@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -190,11 +191,35 @@ std::vector<float> g_work;         // last 3 input frames, then the new ones (st
 using GenerateFn = size_t (*)(void* wp);
 GenerateFn g_wp_next = nullptr;
 uintptr_t g_image_base = 0;
-std::atomic<unsigned long long> g_wp_calls{0}, g_wp_filled{0};
+std::atomic<unsigned long long> g_wp_calls{0}, g_wp_filled{0}, g_wp_written{0}, g_wp_skipped{0}, g_wp_muted{0};
+// Wave player +0x34 (u16): the sound id of the station it plays for. Only the station's own wave players get our
+// block; the engine's and the tyres' have their own ids, and writing to them too made Custom louder with the
+// throttle and quieter on the brake, because the mixer adds every slot up. 0: not known yet, so every wave player
+// gets it and the ids seen are logged; gta6-custom-radio.sound-id next to the index files sets it.
+std::atomic<uint32_t> g_wp_sid{0};
 uint64_t g_wp_cursor = 0;   // under g_ring_mu
 uint32_t g_wp_tick = 0;     // the mixer tick g_wp_block was built for, under g_ring_mu
 uint64_t g_wp_tick_ms = 0;  // when that tick was last seen advancing, under g_ring_mu
 float g_wp_block[512];      // one tick's 256 stereo frames, shared by every wave player of that tick
+// The station's wave players of the tick before and of this one, with their sound id and their headroom (+0xec,
+// dB), under g_ring_mu. A song change starts the next song's wave player before the last one stops: both would
+// get our block and the music would be heard twice, so the one that played alone in the tick before gets silence.
+void* g_prev_wp[8] = {};
+uint16_t g_prev_sid[8] = {};
+float g_prev_hr[8] = {};
+unsigned g_prev_n = 0;
+void* g_cur_wp[8] = {};
+uint16_t g_cur_sid[8] = {};
+float g_cur_hr[8] = {};
+unsigned g_cur_n = 0;
+void* g_solo_wp = nullptr;   // the one that played alone in the last tick that had one of ours
+void* g_mute_wp = nullptr;   // this tick's outgoing wave player, if any
+unsigned g_wp_max_tick = 0;
+uint64_t g_wp_note_ms = 0;
+uint64_t g_wp_diff_ms = 0;
+// Wave player +0xec (f32): the wave's headroom in dB. The game plays the wave at -headroom, so our block is
+// raised by it and Custom plays as loud as the song carrying it.
+constexpr float kHeadroomMax = 24.0f;
 
 size_t hooked_generate(void* wp)
 {
@@ -208,7 +233,11 @@ size_t hooked_generate(void* wp)
     auto* audio = *reinterpret_cast<uint8_t**>(g_image_base + 0xa924088);
     if (!audio) return r;
     auto* w = static_cast<uint8_t*>(wp);
+    const uint16_t sid = *reinterpret_cast<uint16_t*>(w + 0x34);
+    const uint32_t want = g_wp_sid.load();
+    if (want != 0 && sid != want) { ++g_wp_skipped; return r; }
     const uint16_t ch = std::min<uint16_t>(*reinterpret_cast<uint16_t*>(w + 0x78), 8);
+    const float h = *reinterpret_cast<float*>(w + 0xec);
     std::lock_guard<std::mutex> lk(g_ring_mu);
     // Several wave players are asked for the same tick: build its block once, or the cursor would advance
     // once per wave player and the music would run at a multiple of its speed.
@@ -232,16 +261,77 @@ size_t hooked_generate(void* wp)
         g_wp_tick = tick;
         g_wp_tick_ms = now;
         ++g_wp_filled;
+        // The tick just closed: with two of ours playing different songs, the one that played alone before is
+        // the song the game is ending, and it gets silence in this tick.
+        g_mute_wp = nullptr;
+        if (g_prev_n == 2 && g_prev_hr[0] != g_prev_hr[1] && g_solo_wp &&
+            (g_prev_wp[0] == g_solo_wp || g_prev_wp[1] == g_solo_wp))
+            g_mute_wp = g_solo_wp;
+        if (g_prev_n == 1) g_solo_wp = g_prev_wp[0];
+        else if (g_prev_n == 0) g_solo_wp = nullptr;
+        g_prev_n = g_cur_n;
+        for (unsigned i = 0; i < g_cur_n && i < 8; ++i) {
+            g_prev_wp[i] = g_cur_wp[i];
+            g_prev_sid[i] = g_cur_sid[i];
+            g_prev_hr[i] = g_cur_hr[i];
+        }
+        g_cur_n = 0;
+        if (g_prev_n > g_wp_max_tick) g_wp_max_tick = g_prev_n;
+        if (g_log && now - g_wp_note_ms > 2000) {
+            g_wp_note_ms = now;
+            char ids[160] = {};
+            size_t at = 0;
+            for (unsigned i = 0; i < g_prev_n && i < 4 && at < sizeof(ids); ++i)
+                at += static_cast<size_t>(std::snprintf(ids + at, sizeof(ids) - at, "%s0x%04x h%+.1f",
+                                                        i ? " | " : "", g_prev_sid[i], g_prev_hr[i]));
+            g_log("game-sound: wave players: %u last tick (max %u), wrote %llu, skipped %llu, muted %llu%s%s",
+                  g_prev_n, g_wp_max_tick, g_wp_written.load(), g_wp_skipped.load(), g_wp_muted.load(),
+                  g_prev_n ? ": " : "", ids);
+        }
+        // Diagnostic: which u16 fields tell the station's wave player from the engine's and the tyres'. Only the
+        // ones that differ between the tick's wave players are listed, with each player's value.
+        if (g_log && g_prev_n >= 2 && now - g_wp_diff_ms > 5000) {
+            g_wp_diff_ms = now;
+            char line[900] = {};
+            size_t at = 0;
+            for (size_t off = 0; off < 0x100 && at + 96 < sizeof(line); off += 2) {
+                const auto rd = [](void* p, size_t o) {
+                    return *reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(p) + o);
+                };
+                const uint16_t v0 = rd(g_prev_wp[0], off);
+                bool differ = false;
+                for (unsigned i = 1; i < g_prev_n && i < 8; ++i)
+                    if (rd(g_prev_wp[i], off) != v0) { differ = true; break; }
+                if (!differ) continue;
+                at += static_cast<size_t>(std::snprintf(line + at, sizeof(line) - at, " %02zx:", off));
+                for (unsigned i = 0; i < g_prev_n && i < 8 && at + 8 < sizeof(line); ++i)
+                    at += static_cast<size_t>(std::snprintf(line + at, sizeof(line) - at, " %04x",
+                                                            rd(g_prev_wp[i], off)));
+            }
+            g_log("game-sound: fields that differ between the %u wave players:%s", g_prev_n, line);
+        }
     }
+    if (g_cur_n < 8) {
+        g_cur_wp[g_cur_n] = wp;
+        g_cur_sid[g_cur_n] = sid;
+        g_cur_hr[g_cur_n] = h;
+        ++g_cur_n;
+    }
+    const bool muted = wp == g_mute_wp;
+    if (muted) ++g_wp_muted;
+    const float gain = muted || frozen ? 0.0f
+                                       : (std::isfinite(h) && std::fabs(h) <= kHeadroomMax
+                                              ? std::pow(10.0f, h / 20.0f)
+                                              : 1.0f);
     for (uint16_t i = 0; i < ch; ++i) {
         const uint16_t slot = *reinterpret_cast<uint16_t*>(w + 0x08 + 2 * i);
         if (slot == 0xffff) continue;
         auto* dst = reinterpret_cast<float*>(ob + static_cast<size_t>(slot) * 0x400);
         for (size_t k = 0; k < 256; ++k)
-            dst[k] = frozen ? 0.0f
-                            : (ch == 1 ? 0.5f * (g_wp_block[k * 2] + g_wp_block[k * 2 + 1])
-                                       : g_wp_block[k * 2 + (i & 1)]);
+            dst[k] = gain * (ch == 1 ? 0.5f * (g_wp_block[k * 2] + g_wp_block[k * 2 + 1])
+                                     : g_wp_block[k * 2 + (i & 1)]);
     }
+    ++g_wp_written;
     return r;
 }
 
@@ -931,6 +1021,24 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
     // music is never substituted under VISE, because the enqueue slot is not on the game's path.
     {
         g_image_base = reinterpret_cast<uintptr_t>(base);
+        {
+            std::wstring sid = index_path;
+            const size_t slash = sid.find_last_of(L"\\/");
+            sid = (slash == std::wstring::npos ? std::wstring() : sid.substr(0, slash + 1)) +
+                  L"gta6-custom-radio.sound-id";
+            if (FILE* f = _wfopen(sid.c_str(), L"rb")) {
+                char buf[32] = {};
+                const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                const unsigned long v = n ? std::strtoul(buf, nullptr, 0) : 0;
+                if (v > 0 && v < 0x10000) {
+                    g_wp_sid = static_cast<uint32_t>(v);
+                    log("game-sound: only wave players of sound id 0x%04x get Custom's audio", (unsigned)v);
+                } else {
+                    log("game-sound: gta6-custom-radio.sound-id holds no sound id; every wave player gets it");
+                }
+            }
+        }
         auto** vt = reinterpret_cast<void**>(base + 0x65f4e20);
         auto* want = reinterpret_cast<void*>(base + 0x34eb0);
         if (readable(vt, sizeof(void*), false) && *vt == want) {
