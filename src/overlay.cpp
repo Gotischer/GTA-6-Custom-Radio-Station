@@ -6,6 +6,8 @@
 
 #include "overlay.hpp"
 #include "radio_hud.hpp"
+#include "hud_font.hpp"
+#include "logo_off.hpp"
 #include "menu_stock_assets.hpp"
 
 #include <windows.h>
@@ -29,6 +31,11 @@
 void gta6cr_uninstall_size_watch();   // below: the swap chain size watch
 
 namespace fm {
+std::atomic<void (*)()> g_frame_hook{nullptr};
+void overlay_set_frame_hook(void (*hook)()) { g_frame_hook = hook; }
+} // namespace fm
+
+namespace fm {
 namespace {
 
 std::mutex g_mu;
@@ -37,6 +44,8 @@ uint64_t g_update_ms=0; // protected by g_mu
 std::thread g_thread;
 std::atomic<bool> g_quit{false};
 LogFn g_log = nullptr;
+// The HUD's fonts in VISE's scripts folder: written once, before the HUD can draw.
+hud_font::Ready g_vise_fonts;
 
 // ---- VISE overlay draw bridge (vise_luau.h, vise_luau_ui_bridge_v1) -----------------------
 // With enable_overlay=true, VISE draws an ImGui overlay INTO the game's frame and hands its
@@ -58,6 +67,15 @@ struct UiBridge {
     void* push_font; void* pop_font;
     void(__cdecl* measure_text)(void*, const char*, uint32_t, float*, float*);
     void(__cdecl* draw_text_ex)(void*, float, float, const char*, float, float, float, float, uint32_t);
+    // Appended by newer VISE hosts (0.6+): RGBA8 canvases for pictures. Check `size` before calling.
+    uint32_t(__cdecl* create_canvas)(void*, uint32_t, uint32_t);
+    int(__cdecl* update_canvas)(void*, uint32_t, const uint8_t*, size_t, uint32_t);
+    int(__cdecl* draw_canvas)(void*, uint32_t, float, float, float, float, float, float, float, float);
+    void(__cdecl* destroy_canvas)(void*, uint32_t);
+    void(__cdecl* get_viewport_size)(void*, float*, float*);
+    void(__cdecl* push_clip_rect)(void*, float, float, float, float);
+    void(__cdecl* pop_clip_rect)(void*);
+    void(__cdecl* draw_rect_outline)(void*, float, float, float, float, float, float, float, float, float, float);
 };
 using SetBridgeFn = int(__cdecl*)(const UiBridge*);
 using DispatchFn = int(__cdecl*)(int);
@@ -65,6 +83,7 @@ using DispatchFn = int(__cdecl*)(int);
 std::atomic<const UiBridge*> g_bridge{nullptr};
 std::atomic<unsigned long long> g_bridge_frame_ms{0};   // last frame drawn through the bridge
 std::atomic<bool> g_reload_fonts{false};
+std::atomic<bool> g_luau_bound{false};   // vise-luau handed us its bridge (it then calls the draw itself)
 thread_local int g_depth = 0;                           // re-entry through another forwarding plugin
 
 // Other loaded plugins exporting both bridge functions, in load order (never this one).
@@ -186,6 +205,131 @@ void fill_rect(Canvas& c, float x, float y, float w, float h, float r, float g, 
         for (int xx = x0; xx < x1; ++xx) blend(c.px[yy * c.w + xx], r, g, b, a);
 }
 
+// Text VISE's overlay fonts can't draw: they hold Latin, Cyrillic and punctuation only, so Chinese, Japanese,
+// Korean, Arabic, Greek and the like came out as "?" (issue #103). Windows draws that text (its fonts fall back to
+// ones that have the characters) into a picture, which goes on the card like the cover does.
+bool needs_system_font(const std::string& t)
+{
+    for (size_t i = 0; i < t.size();) {
+        const unsigned char c = (unsigned char)t[i];
+        uint32_t cp = c;
+        int n = 1;
+        if (c >= 0xF0) { cp = c & 0x07; n = 4; }
+        else if (c >= 0xE0) { cp = c & 0x0F; n = 3; }
+        else if (c >= 0xC0) { cp = c & 0x1F; n = 2; }
+        for (int k = 1; k < n && i + k < t.size(); ++k) cp = cp << 6 | ((unsigned char)t[i + k] & 0x3F);
+        i += n;
+        if (cp < 0x250 || (cp >= 0x400 && cp <= 0x4FF) || (cp >= 0x2000 && cp <= 0x206F)) continue;
+        return true;
+    }
+    return false;
+}
+
+struct TextPicture {
+    std::string text;
+    int px = 0;
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;   // white, with the text's coverage as alpha
+    uint32_t canvas = 0;
+    bool uploaded = false;
+    unsigned used = 0;
+};
+
+// The picture of one text at one size, made once and kept (a few at a time).
+TextPicture* system_text(const fm::UiBridge* b, const std::string& t, int px)
+{
+    static std::vector<TextPicture> cache;
+    static unsigned clock = 0;
+    ++clock;
+    for (auto& p : cache)
+        if (p.px == px && p.text == t) { p.used = clock; return p.rgba.empty() ? nullptr : &p; }
+    TextPicture pic;
+    pic.text = t;
+    pic.px = px;
+    pic.used = clock;
+    const std::wstring w = [&] {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, t.data(), (int)t.size(), nullptr, 0);
+        std::wstring out(n > 0 ? n : 0, L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, t.data(), (int)t.size(), out.data(), n);
+        return out;
+    }();
+    if (HDC dc = CreateCompatibleDC(nullptr)) {
+        HFONT f = CreateFontW(-px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ old_font = f ? SelectObject(dc, f) : nullptr;
+        RECT r{0, 0, 0, 0};
+        DrawTextW(dc, w.c_str(), (int)w.size(), &r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        pic.w = std::min<int>(r.right + 2, 4096);
+        pic.h = std::min<int>(r.bottom, 512);
+        if (pic.w > 2 && pic.h > 0) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+            bi.bmiHeader.biWidth = pic.w;
+            bi.bmiHeader.biHeight = -pic.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            void* bits = nullptr;
+            if (HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0)) {
+                HGDIOBJ old_bmp = SelectObject(dc, bmp);
+                memset(bits, 0, size_t(pic.w) * pic.h * 4);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, RGB(255, 255, 255));
+                RECT d{1, 0, pic.w, pic.h};
+                DrawTextW(dc, w.c_str(), (int)w.size(), &d, DT_SINGLELINE | DT_NOPREFIX);
+                GdiFlush();
+                pic.rgba.resize(size_t(pic.w) * pic.h * 4);
+                const auto* src = static_cast<const uint8_t*>(bits);
+                for (size_t i = 0; i < size_t(pic.w) * pic.h; ++i) {
+                    const uint8_t a = std::max({src[i * 4], src[i * 4 + 1], src[i * 4 + 2]});
+                    pic.rgba[i * 4] = pic.rgba[i * 4 + 1] = pic.rgba[i * 4 + 2] = 255;
+                    pic.rgba[i * 4 + 3] = a;
+                }
+                SelectObject(dc, old_bmp);
+                DeleteObject(bmp);
+            }
+        }
+        if (old_font) SelectObject(dc, old_font);
+        if (f) DeleteObject(f);
+        DeleteDC(dc);
+    }
+    if (cache.size() >= 6) {
+        auto oldest = std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) { return a.used < b.used; });
+        if (oldest->canvas && b->destroy_canvas) b->destroy_canvas(b->ctx, oldest->canvas);
+        cache.erase(oldest);
+    }
+    cache.push_back(std::move(pic));
+    return cache.back().rgba.empty() ? nullptr : &cache.back();
+}
+
+// The "Now playing" card's cover: the picture fitted into its square (aspect kept, centred), bilinear.
+void blit_cover(Canvas& c, const hud::Card& card, float fade)
+{
+    const CoverImage* img = card.art;
+    if (!img || img->w <= 0 || img->h <= 0 || img->rgba.size() < (size_t)img->w * img->h * 4) return;
+    if (card.art_w < 1.f || card.art_h < 1.f) return;
+    const float k = std::min(card.art_w / img->w, card.art_h / img->h);
+    const float dw = img->w * k, dh = img->h * k;
+    const float ox = card.art_x + (card.art_w - dw) * .5f, oy = card.art_y + (card.art_h - dh) * .5f;
+    const int x0 = std::max(0, (int)std::floor(ox)), x1 = std::min(c.w, (int)std::ceil(ox + dw));
+    const int y0 = std::max(0, (int)std::floor(oy)), y1 = std::min(c.h, (int)std::ceil(oy + dh));
+    auto at = [&](int xx, int yy, int ch) { return (float)img->rgba[((size_t)yy * img->w + xx) * 4 + ch]; };
+    for (int y = y0; y < y1; ++y) {
+        const float fy = (y + .5f - oy) / dh * img->h - .5f;
+        const int ya = std::clamp((int)std::floor(fy), 0, img->h - 1), yb = std::min(ya + 1, img->h - 1);
+        const float ty = std::clamp(fy - ya, 0.f, 1.f);
+        for (int x = x0; x < x1; ++x) {
+            const float fx = (x + .5f - ox) / dw * img->w - .5f;
+            const int xa = std::clamp((int)std::floor(fx), 0, img->w - 1), xb = std::min(xa + 1, img->w - 1);
+            const float tx = std::clamp(fx - xa, 0.f, 1.f);
+            float v[4];
+            for (int ch = 0; ch < 4; ++ch)
+                v[ch] = ((at(xa, ya, ch) * (1 - tx) + at(xb, ya, ch) * tx) * (1 - ty) +
+                         (at(xa, yb, ch) * (1 - tx) + at(xb, yb, ch) * tx) * ty) / 255.f;
+            blend(c.px[y * c.w + x], v[0], v[1], v[2], v[3] * fade);
+        }
+    }
+}
+
 std::wstring hud_text(const std::string& s){
     std::wstring w(s.size(),0);
     if(!s.empty())w.resize(MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),int(w.size())));
@@ -230,10 +374,10 @@ bool present(HWND wnd, Canvas& c, int x, int y, BYTE opacity=255)
     return ok;
 }
 
-// Draws text through a grayscale mask (GDI can't write alpha): soft shadow, then white
+// Draws text through a grayscale mask (GDI can't write alpha): soft shadow, then the color r,g,b
 // (or the grey `shade`, without the shadow when `shadow` is false).
 void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, float fade = 1.f, float shade = 1.f,
-          bool shadow = true)
+          bool shadow = true, float r = 1.f, float g = 1.f, float b = 1.f)
 {
     memset(c.mask, 0, (size_t)c.w * c.h * 4);
     HGDIOBJ of = SelectObject(c.mdc, font);
@@ -251,6 +395,7 @@ void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, 
     for (int pass = shadow ? 0 : 1; pass < 2; ++pass) {
         const int ox = pass == 0 ? sh : 0, oy = pass == 0 ? sh : 0;
         const float v = pass == 0 ? 0.f : shade, k = (pass == 0 ? 0.6f : 1.f) * fade;
+        const float cr = pass == 0 ? 0.f : v * r, cg = pass == 0 ? 0.f : v * g, cb = pass == 0 ? 0.f : v * b;
         for (int yy = std::max(0, ty); yy < std::min(c.h, ty + th); ++yy) {
             const int dy = yy + oy;
             if (dy < 0 || dy >= c.h) continue;
@@ -259,7 +404,7 @@ void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, 
                 if (dx < 0 || dx >= c.w) continue;
                 const uint32_t m = c.mask[yy * c.w + xx];
                 const uint32_t cov = std::max({m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF});
-                if (cov) blend(c.px[dy * c.w + dx], v, v, v, k * cov / 255.f);
+                if (cov) blend(c.px[dy * c.w + dx], cr, cg, cb, k * cov / 255.f);
             }
         }
     }
@@ -312,15 +457,17 @@ void run()
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"GTA6CR_Overlay";
     RegisterClassW(&wc);
-    HWND wnd=nullptr, pnl=nullptr, srcw=nullptr, npw=nullptr;
+    HWND wnd=nullptr, pnl=nullptr, srcw=nullptr, npw=nullptr, lyw=nullptr;
     uint64_t repair_at=0;
     hud::Route last_route=hud::Route::waiting;
     uint64_t report_at=0;
-    Canvas pcanvas, scanvas, ncanvas;
-    HFONT pfont = nullptr, tfont = nullptr, hfont = nullptr, label_font = nullptr;
-    int pfont_px = 0;
-    bool pvis = false, svis = false, nvis = false;
-    std::string pkey, skey, nkey;
+    Canvas pcanvas, scanvas, ncanvas, lcanvas;
+    HFONT pfont = nullptr, tfont = nullptr, hfont = nullptr, label_font = nullptr, lyfont = nullptr, lynfont = nullptr;
+    int pfont_px = 0, lyfont_px = 0, lyfont_weight = -1, lynfont_px = 0;
+    bool lyfont_italic = false, lynfont_italic = false;
+    std::wstring lyfont_face;
+    bool pvis = false, svis = false, nvis = false, lvis = false;
+    std::string pkey, skey, nkey, lkey;
 
     Canvas canvas;
     HFONT font = nullptr;
@@ -344,10 +491,12 @@ void run()
         const auto now=GetTickCount64();
         if(now>=repair_at || (!game && now+1800>=repair_at)){
             // A runner can recreate its top-level window during a mode switch.
-            const auto next=static_cast<HWND>(overlay_game_window());
+            // Keep the window already found while it still qualifies: a trainer or another mod's own
+            // window of the same size made the HUD jump between the two (issue #60).
+            const auto next=game && game_candidate(game) ? game : static_cast<HWND>(overlay_game_window());
             if(game!=next){
                 game=next;
-                pkey.clear();nkey.clear();skey.clear();last_key.clear();
+                pkey.clear();nkey.clear();skey.clear();lkey.clear();last_key.clear();
             }
             auto repair=[&](HWND& window,bool& shown,std::string& key){
                 if(window && GetWindowThreadProcessId(window,nullptr)==GetCurrentThreadId())return;
@@ -356,10 +505,10 @@ void run()
                 key.clear();
             };
             repair(wnd,visible,last_key);repair(pnl,pvis,pkey);
-            repair(srcw,svis,skey);repair(npw,nvis,nkey);
-            if(g_log && (!repair_at || !wnd || !pnl || !srcw || !npw))
-                g_log("radio HUD: overlay windows bar=%d controls=%d note=%d track=%d",
-                      !!wnd,!!pnl,!!srcw,!!npw);
+            repair(srcw,svis,skey);repair(npw,nvis,nkey);repair(lyw,lvis,lkey);
+            if(g_log && (!repair_at || !wnd || !pnl || !srcw || !npw || !lyw))
+                g_log("radio HUD: overlay windows bar=%d controls=%d note=%d track=%d lyric=%d",
+                      !!wnd,!!pnl,!!srcw,!!npw,!!lyw);
             repair_at=now+2000;
         }
         if(game && !game_candidate(game))game=nullptr;
@@ -434,11 +583,13 @@ void run()
                             std::to_string(card.h)+","+std::to_string(int(std::lround(fade*255)));
             for(const auto& t:card.labels)key+="|"+t.text;
             for(const auto& g:card.glyphs)key+="|"+g.key+(g.image?g.image:"");
+            if(card.art)key+="|art:"+std::to_string(reinterpret_cast<size_t>(card.art));
             if(key==last)return;
             last.clear();
             if(!canvas.resize(int(card.w),int(card.h)))return;
             memset(canvas.px,0,size_t(canvas.w)*canvas.h*4);
             for(const auto& b:card.boxes)fill_rect(canvas,b.x,b.y,b.w,b.h,b.r,b.g,b.b,b.a);
+            blit_cover(canvas,card,fade);
             for(const auto& t:card.labels)
                 text(canvas,faces[t.face],t.text,int(t.x+.5f),int(t.y+t.height*.5f+.5f),0,1.f,t.shade,false);
             for(const auto& glyph:card.glyphs)draw_glyph(canvas,pfont,glyph);
@@ -490,6 +641,77 @@ void run()
             if (!svis) {
                 SetWindowPos(srcw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 svis = true;
+            }
+        }
+        // Lyrics: one line in its own click-through window (bottom-centre by default). Drawn even when
+        // the radio wheel (and its bar) is closed. The VISE overlay's fonts only carry Latin glyphs, so
+        // the line uses GDI, which also renders CJK text.
+        const bool lyr = have && !IsIconic(game) && fg_pid == GetCurrentProcessId() && lyw && s.lyric_show &&
+                         !s.lyric_text.empty();
+        if (!lyr) {
+            if (lvis) { ShowWindow(lyw, SW_HIDE); lvis = false; lkey.clear(); }
+        } else {
+            const std::string& t = s.lyric_text;
+            const int lpx = std::max(12, (int)std::lround(rc.bottom * s.lyric_size));
+            const bool cjk = std::any_of(t.begin(), t.end(), [](unsigned char c) { return c >= 0x80; });
+            std::wstring face = cjk ? std::wstring(L"Microsoft YaHei UI") : std::wstring(L"Segoe UI");
+            if (!s.lyric_font.empty()) face = hud_text(s.lyric_font);
+            if (lpx != lyfont_px || !lyfont || face != lyfont_face || s.lyric_weight != lyfont_weight ||
+                s.lyric_italic != lyfont_italic) {
+                if (lyfont) DeleteObject(lyfont);
+                lyfont = CreateFontW(-lpx, 0, 0, 0, s.lyric_weight, s.lyric_italic ? TRUE : FALSE, 0, 0, DEFAULT_CHARSET,
+                                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face.c_str());
+                lyfont_px = lpx;
+                lyfont_face = face;
+                lyfont_weight = s.lyric_weight;
+                lyfont_italic = s.lyric_italic;
+                lkey.clear();
+            }
+            const bool note = s.lyric_note;
+            if (note && (lpx != lynfont_px || !lynfont || s.lyric_italic != lynfont_italic)) {
+                if (lynfont) DeleteObject(lynfont);
+                lynfont = CreateFontW(-lpx, 0, 0, 0, FW_NORMAL, s.lyric_italic ? TRUE : FALSE, 0, 0, DEFAULT_CHARSET,
+                                      OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                                      L"Segoe UI Symbol");
+                lynfont_px = lpx;
+                lynfont_italic = s.lyric_italic;
+                lkey.clear();
+            }
+            const SIZE ts = text_extent(lyfont, t);
+            const SIZE nts = note ? text_extent(lynfont, "\xE2\x99\xAA") : SIZE{0, 0};
+            const int gap = note ? std::max(2, (int)std::lround(lpx * 0.25f)) : 0;
+            const int padx = std::max(2, (int)std::lround(lpx * 0.45f)), pady = std::max(1, (int)std::lround(lpx * 0.22f));
+            const int w = ts.cx + nts.cx + gap + padx * 2, h = std::max(ts.cy, nts.cy) + pady * 2;
+            const int cx = org.x + (int)std::lround(s.lyric_x * rc.right);
+            const int ty = org.y + (int)std::lround(s.lyric_y * rc.bottom);
+            const int x = cx - w / 2, y = ty;
+            const std::string key = t + "|" + std::to_string((int)note) + "|" + std::to_string(x) + "," + std::to_string(y) + "," +
+                                    std::to_string(w) + "x" + std::to_string(h) + "|" +
+                                    std::to_string((int)s.lyric_color[0]) + "," + std::to_string((int)s.lyric_color[1]) +
+                                    "," + std::to_string((int)s.lyric_color[2]) + "," +
+                                    std::to_string((int)s.lyric_color[3]) + "|" +
+                                    std::to_string((int)s.lyric_bg[0]) + "," + std::to_string((int)s.lyric_bg[1]) + "," +
+                                    std::to_string((int)s.lyric_bg[2]) + "," + std::to_string((int)s.lyric_bg[3]) +
+                                    "|" + std::to_string((int)s.lyric_shadow);
+            if (key != lkey && lcanvas.resize(w, h)) {
+                memset(lcanvas.px, 0, (size_t)w * h * 4);
+                if (s.lyric_bg[3])
+                    fill_rect(lcanvas, 0, 0, (float)w, (float)h, s.lyric_bg[0] / 255.f, s.lyric_bg[1] / 255.f,
+                              s.lyric_bg[2] / 255.f, s.lyric_bg[3] / 255.f);
+                const float ca = s.lyric_color[3] / 255.f;
+                const float cr = s.lyric_color[0] / 255.f, cg = s.lyric_color[1] / 255.f, cb = s.lyric_color[2] / 255.f;
+                int tx = padx;
+                if (note && nts.cx) {
+                    text(lcanvas, lynfont, "\xE2\x99\xAA", tx + nts.cx / 2, h / 2, 2, ca, 1.f, s.lyric_shadow, cr, cg, cb);
+                    tx += nts.cx + gap;
+                }
+                text(lcanvas, lyfont, t, tx + ts.cx / 2, h / 2, 2, ca, 1.f, s.lyric_shadow, cr, cg, cb);
+                if (present(lyw, lcanvas, x, y)) lkey = key;
+                else lkey.clear();
+            }
+            if (!lvis) {
+                SetWindowPos(lyw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                lvis = true;
             }
         }
         if (!show) {
@@ -561,6 +783,7 @@ void run()
     pcanvas.free();
     scanvas.free();
     ncanvas.free();
+    lcanvas.free();
     if (font) DeleteObject(font);
     if (pfont) DeleteObject(pfont);
     if (hfont) DeleteObject(hfont);
@@ -569,7 +792,10 @@ void run()
     if (pnl) DestroyWindow(pnl);
     if (srcw) DestroyWindow(srcw);
     if (npw) DestroyWindow(npw);
+    if (lyw) DestroyWindow(lyw);
     DestroyWindow(wnd);
+    if (lyfont) DeleteObject(lyfont);
+    if (lynfont) DeleteObject(lynfont);
 }
 
 } // namespace
@@ -586,6 +812,13 @@ void overlay_start(LogFn log)
     if (g_thread.joinable()) return;
     g_log = log;
     g_quit = false;
+    try {
+        g_vise_fonts = hud_font::prepare(menu::stock_local_theme(true), vise_scripts_folder());
+    } catch (...) {
+        g_vise_fonts = {};
+    }
+    if (log) log("radio HUD: for VISE's overlay: body font %s, heading font %s, %d button pictures",
+                 g_vise_fonts.body > 0 ? "ready" : "missing", g_vise_fonts.heading > 0 ? "ready" : "missing", g_vise_fonts.pictures);
     g_thread = std::thread(run);
 }
 
@@ -635,6 +868,7 @@ std::atomic<HWND> g_sc_game{nullptr};
 
 HRESULT STDMETHODCALLTYPE size_present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    if (const auto hook = fm::g_frame_hook.load()) hook();
     __try {
         DXGI_SWAP_CHAIN_DESC d{};
         const HWND game = g_sc_game.load();
@@ -651,8 +885,26 @@ HRESULT STDMETHODCALLTYPE size_present(IDXGISwapChain* sc, UINT sync, UINT flags
     return prev ? prev(sc, sync, flags) : S_OK;
 }
 
+// Wine's own files carry a mark right after the DOS header.
+bool wine_made(const wchar_t* name)
+{
+    const auto* m = reinterpret_cast<const char*>(GetModuleHandleW(name));
+    return m && !std::memcmp(m + 0x40, "Wine builtin DLL", 16);
+}
+
+// Wine can run with DXVK's dxgi.dll next to its own d3d11.dll (a setup for Direct3D 12 games). The two don't work
+// together: creating the device below crashes the game.
+bool mixed_direct3d()
+{
+    return wine_made(L"d3d11.dll") != wine_made(L"dxgi.dll");
+}
+
 void install_size_watch()
 {
+    if (mixed_direct3d()) {
+        if (fm::g_log) fm::g_log("bar: Direct3D 11 and DXGI come from different places here; the bars follow the window");
+        return;
+    }
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -681,7 +933,10 @@ void install_size_watch()
     if (SUCCEEDED(hr) && sc) {
         void** vt = *reinterpret_cast<void***>(sc);
         DWORD old = 0;
-        if (VirtualProtect(&vt[8], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+        if (vt[8] == reinterpret_cast<void*>(&size_present)) {
+            // Already watching. Taking our own hook as the "previous" Present would make it call itself
+            // every frame: a stack overflow at the first frame (issue #86).
+        } else if (VirtualProtect(&vt[8], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
             g_prev_present = reinterpret_cast<PresentFn>(vt[8]);
             InterlockedExchangePointer(&vt[8], reinterpret_cast<void*>(&size_present));
             VirtualProtect(&vt[8], sizeof(void*), old, &old);
@@ -697,30 +952,44 @@ void install_size_watch()
     DestroyWindow(w);
 }
 
-// A clean condensed font from Windows (falls back to the overlay's default font).
-uint32_t load_ui_font(const fm::UiBridge* b, int px,const char* theme=nullptr)
+// The radio's body or heading font (px is the letter size, as in the HUD's own windows). 0 = the overlay's default font.
+uint32_t load_ui_font(const fm::UiBridge* b, int px, bool heading=false)
 {
     if (b->size < offsetof(fm::UiBridge, draw_text_ex) + sizeof(void*) || !b->load_font || !b->draw_text_ex) return 0;
-    if(theme)if(const auto id=b->load_font(b->ctx,theme,float(px)))return id;
-    const auto fallback=theme && std::string_view(theme).ends_with("heading.ttf")
-        ? "fonts/BarlowCondensed-Bold.ttf" : "fonts/Barlow-SemiBold.ttf";
-    if(const auto id=b->load_font(b->ctx,fallback,float(px)))return id;
-    for (const char* f : {"C:\\Windows\\Fonts\\bahnschrift.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"}) {
-        if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) continue;
-        if (const uint32_t id = b->load_font(b->ctx, f, (float)px)) return id;
-    }
-    return 0;
+    const float ratio = heading ? fm::g_vise_fonts.heading : fm::g_vise_fonts.body;
+    if (ratio <= 0.f) return 0;
+    const std::string file = std::string(fm::hud_font::kDir) + (heading ? "heading.ttf" : "body.ttf");
+    const uint32_t id = b->load_font(b->ctx, file.c_str(), (float)px * ratio);
+    static std::atomic<bool> said[2];
+    if (fm::g_log && !said[heading].exchange(true))
+        fm::g_log("radio HUD: VISE %s the %s font (%d px letters, %.1f px line)", id ? "loaded" : "could not load",
+                  heading ? "heading" : "body", px, px * ratio);
+    return id;
 }
 
 bool bridge_draw(const fm::UiBridge* b)
 {
+    if (const auto hook = fm::g_frame_hook.load()) hook();
     fm::OverlayState s;
     {
         std::lock_guard<std::mutex> lk(fm::g_mu);
         s = fm::g_state;
     }
+    // Hosts from before the RGBA canvases draw the card without its cover, as before.
+    if (b->size < offsetof(fm::UiBridge, draw_canvas) + sizeof(void*) || !b->create_canvas || !b->update_canvas || b->draw_canvas == nullptr)
+        s.np_cover.reset();
     if(!b->draw_rect || (!b->draw_text &&
        (b->size<offsetof(fm::UiBridge,draw_text_ex)+sizeof(void*) || !b->draw_text_ex)))return false;
+    // VISE reads fonts from its scripts folder only, and only with vise-luau installed. Without them the text comes in a
+    // tiny bitmap font. Under Wine the HUD's own windows work well, so they take over.
+    static const bool readable = !wine_made(L"ntdll.dll") ||
+        (b->size >= offsetof(fm::UiBridge, draw_text_ex) + sizeof(void*) && b->load_font && b->draw_text_ex &&
+         b->load_font(b->ctx, "fonts/Barlow-SemiBold.ttf", 16.f));
+    if (!readable) {
+        static std::atomic<bool> said{false};
+        if (fm::g_log && !said.exchange(true)) fm::g_log("radio HUD: VISE can't read the HUD's fonts here; the HUD uses its own windows");
+        return false;
+    }
     if(fm::g_reload_fonts.exchange(false)){
         g_font_times_px=g_font_ctl_px=g_font_np_px=0;
         g_bridge_game=nullptr;
@@ -755,10 +1024,19 @@ bool bridge_draw(const fm::UiBridge* b)
     }
     if (!song && vol_k <= 0 && src_k <= 0 && !ctl && np_k <= 0) return true;
 
-    // VISE's overlay draws in the swap chain's pixels (see install_size_watch); the window when unknown.
+    // The size VISE's overlay draws at: VISE says so itself (0.6+). Before, the swap chain's size was used, but on
+    // runners that render the game larger than its window (a 4K picture in a 1440p window) VISE draws at the
+    // window's size, so everything on the right half was off screen (issues #66 and #90). Older VISE: the swap
+    // chain's pixels (see install_size_watch), or the window when unknown.
     g_sc_game = g_bridge_game;
     float sw = (float)rc.right, sh = (float)rc.bottom;
-    if (GetTickCount64() - g_sc_ms.load() < 3000 && g_sc_w.load() && g_sc_h.load()) {
+    float vw = 0.f, vh = 0.f;
+    if (b->size >= offsetof(fm::UiBridge, get_viewport_size) + sizeof(void*) && b->get_viewport_size)
+        b->get_viewport_size(b->ctx, &vw, &vh);
+    if (vw >= 320.f && vh >= 200.f && vw < 16384.f && vh < 16384.f) {
+        sw = vw;
+        sh = vh;
+    } else if (GetTickCount64() - g_sc_ms.load() < 3000 && g_sc_w.load() && g_sc_h.load()) {
         sw = (float)g_sc_w.load();
         sh = (float)g_sc_h.load();
     }
@@ -783,12 +1061,12 @@ bool bridge_draw(const fm::UiBridge* b)
     if (times_px != g_font_times_px) { g_font_times_px = times_px; g_font_times = load_ui_font(b, times_px); }
     if (ctl_px != g_font_ctl_px) {
         g_font_ctl_px = ctl_px;
-        g_font_ctl = load_ui_font(b,ctl_px,"radio-menu-theme/body.ttf");
-        g_font_labels = load_ui_font(b,int(std::lround(ctl_px*1.15f)),"radio-menu-theme/heading.ttf");
-        g_font_head = load_ui_font(b,int(std::lround(ctl_px*1.28f)),"radio-menu-theme/heading.ttf");
+        g_font_ctl = load_ui_font(b,ctl_px);
+        g_font_labels = load_ui_font(b,int(std::lround(ctl_px*1.15f)),true);
+        g_font_head = load_ui_font(b,int(std::lround(ctl_px*1.28f)),true);
     }
     const int np_px = std::max(14, (int)std::lround(ctl_px * 1.38f));
-    if (np_px != g_font_np_px) { g_font_np_px = np_px; g_font_np = load_ui_font(b,np_px,"radio-menu-theme/heading.ttf"); }
+    if (np_px != g_font_np_px) { g_font_np_px = np_px; g_font_np = load_ui_font(b,np_px,true); }
     uint32_t font = g_font_times;
     auto text_size = [&](const std::string& t, float& w, float& h) {
         w = 8.f * (float)t.size();
@@ -806,7 +1084,7 @@ bool bridge_draw(const fm::UiBridge* b)
 
     auto glyph=[&](const fm::hud::Glyph& g,float left,float top,float fade){
         if(g.image && b->size>=offsetof(fm::UiBridge,draw_image)+sizeof(void*) && b->draw_image){
-            const auto path=std::string("radio-menu-theme/prompts/")+g.image+".png";
+            const auto path=std::string(fm::hud_font::kDir)+"prompts/"+g.image+".png";
             if(b->draw_image(b->ctx,path.c_str(),left+g.x+(g.w-g.h)*.5f,top+g.y,g.h,g.h,1,1,1,fade))return;
         }
         fm::hud::keycap(g,[&](float x,float y,float w,float h,float shade,float radius){
@@ -839,18 +1117,59 @@ bool bridge_draw(const fm::UiBridge* b)
     if(ctl || np_k>0){
         const uint32_t faces[]={g_font_labels?g_font_labels:g_font_ctl,g_font_np?g_font_np:g_font_ctl,
                                 g_font_head?g_font_head:g_font_ctl,g_font_ctl};
+        const bool has_canvas=b->size>=offsetof(fm::UiBridge,draw_canvas)+sizeof(void*) && b->create_canvas &&
+                              b->update_canvas && b->draw_canvas;
         auto cards=fm::hud::layout(s,sw,sh,ctl,np_k>0,
             [&](fm::hud::Face face,const std::string& t){
                 font=faces[face];
                 float w,h;
                 text_size(t,w,h);
+                if(has_canvas && fm::needs_system_font(t))
+                    if(const fm::TextPicture* p=fm::system_text(b,t,std::max(8,(int)std::lround(h*0.78f))))
+                        w=p->w*(h/(float)p->h);
                 return fm::hud::Size{w,h};
             });
+        auto cover=[&](const fm::hud::Card& card,float fade){
+            const fm::CoverImage* img=card.art;
+            if(!img || img->w<=0 || img->h<=0 || card.art_w<1.f || card.art_h<1.f)return;
+            if(b->size<offsetof(fm::UiBridge,draw_canvas)+sizeof(void*) || !b->create_canvas || !b->update_canvas || !b->draw_canvas)return;
+            static uint32_t canvas_id=0;
+            static const void* uploaded=nullptr;
+            static int cw=0,ch=0;
+            if(img->w!=cw || img->h!=ch){
+                if(canvas_id && b->destroy_canvas)b->destroy_canvas(b->ctx,canvas_id);
+                canvas_id=b->create_canvas(b->ctx,(uint32_t)img->w,(uint32_t)img->h);
+                cw=img->w;ch=img->h;uploaded=nullptr;
+            }
+            if(canvas_id && uploaded!=img){
+                if(b->update_canvas(b->ctx,canvas_id,img->rgba.data(),img->rgba.size(),(uint32_t)img->w*4))uploaded=img;
+            }
+            if(!canvas_id || uploaded!=img)return;
+            const float k=std::min(card.art_w/img->w,card.art_h/img->h);
+            const float dw=img->w*k,dh=img->h*k;
+            b->draw_canvas(b->ctx,canvas_id,card.x+card.art_x+(card.art_w-dw)*.5f,
+                           card.y+card.art_y+(card.art_h-dh)*.5f,dw,dh,1,1,1,fade);
+        };
         auto panel=[&](const fm::hud::Card& card,float fade){
             for(const auto& box:card.boxes)
                 b->draw_rect(b->ctx,card.x+box.x,card.y+box.y,box.w,box.h,box.r,box.g,box.b,box.a*fade,box.radius);
+            cover(card,fade);
             for(const auto& t:card.labels){
                 font=faces[t.face];
+                if(has_canvas && fm::needs_system_font(t.text)){
+                    float w,h;
+                    text_size(t.text,w,h);
+                    if(fm::TextPicture* p=fm::system_text(b,t.text,std::max(8,(int)std::lround(h*0.78f)))){
+                        if(!p->canvas)p->canvas=b->create_canvas(b->ctx,(uint32_t)p->w,(uint32_t)p->h);
+                        if(p->canvas && !p->uploaded)
+                            p->uploaded=b->update_canvas(b->ctx,p->canvas,p->rgba.data(),p->rgba.size(),(uint32_t)p->w*4)!=0;
+                        if(p->uploaded){
+                            b->draw_canvas(b->ctx,p->canvas,card.x+t.x,card.y+t.y,p->w*(h/(float)p->h),h,
+                                           t.shade,t.shade,t.shade,fade);
+                            continue;
+                        }
+                    }
+                }
                 put_text(card.x+t.x,card.y+t.y,t.text,t.shade,t.shade,t.shade,fade);
             }
             font=g_font_ctl;
@@ -884,6 +1203,13 @@ bool bridge_draw(const fm::UiBridge* b)
 
 } // namespace
 
+// One watch for the whole plugin: VISE's HUD and vise-luau's bridge can both ask for it (issue #86).
+void install_size_watch_once()
+{
+    static std::atomic<bool> started{false};
+    if (!started.exchange(true)) std::thread(install_size_watch).detach();
+}
+
 void gta6cr_uninstall_size_watch()
 {
     // Only take the hook out if nothing has replaced it since (VISE puts its own entry back itself).
@@ -903,12 +1229,12 @@ extern "C" __declspec(dllexport) int __cdecl vise_luau_set_ui_bridge(const fm::U
     const int d = fm::g_depth;
     if (d == 0) {
         if (bridge && bridge->size < offsetof(fm::UiBridge, draw_line)) return 1;   // too old to use
+        fm::g_luau_bound = bridge != nullptr;
         fm::g_bridge = bridge;
         fm::g_reload_fonts=true;
         fm::g_bridge_frame_ms=0;
         if (fm::g_log) fm::g_log("radio HUD: VISE overlay %s", bridge ? "bound" : "cleared");
-        static std::atomic<bool> watching{false};
-        if (bridge && !watching.exchange(true)) std::thread(install_size_watch).detach();
+        if (bridge) install_size_watch_once();
     }
     fm::SetBridgeFn sets[8];
     fm::DispatchFn disps[8];
@@ -948,3 +1274,90 @@ extern "C" __declspec(dllexport) int __cdecl vise_luau_dispatch_ui(int overlay_o
     }
     return r;
 }
+
+// ---- VISE 0.5+: a HUD draw callback of our own ------------------------------------------------
+// VISE 0.4 / 0.5 hand the Luau UI bridge only to vise-luau.asi, so the mod never got it and drew in
+// separate always-on-top windows (which a fullscreen game, or KWin under Linux, hides). With the
+// "overlay_draw" capability (ABI 1.4) the mod registers its own per-frame HUD callback and takes the
+// same draw bridge from vise_core.dll. The build SDK is ABI 1.1, so the 1.4 slots are read by offset.
+namespace fm {
+namespace {
+using HudFn = void(VISE_CALL*)(void*, const void*);
+struct HudOps {
+    vise_status_t(VISE_CALL* add)(void*, HudFn, void*, vise_handle_t*);
+    vise_status_t(VISE_CALL* remove)(void*, vise_handle_t);
+};
+constexpr size_t kHudOffset = 152;   // ABI 1.4, Windows x64: register_hud, then unregister_hud
+UiBridge g_core_bridge{};
+std::atomic<bool> g_core_tried{false};
+void* g_hud_ctx = nullptr;
+HudOps g_hud_ops{};
+vise_handle_t g_hud{};
+
+const UiBridge* core_bridge()
+{
+    if (g_core_bridge.size) return &g_core_bridge;
+    if (g_core_tried.exchange(true)) return nullptr;
+    using GetFn = int(VISE_CALL*)(void*, uint32_t);
+    GetFn get = nullptr;
+    if (HMODULE core = GetModuleHandleW(L"vise_core.dll")) get = reinterpret_cast<GetFn>(GetProcAddress(core, "vise_core_get_ui_bridge"));
+    if (!get) {   // another file name: find the module that exports it
+        HMODULE mods[512] = {};
+        DWORD needed = 0;
+        if (EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &needed))
+            for (DWORD i = 0; i < needed / sizeof(HMODULE) && !get; ++i)
+                get = reinterpret_cast<GetFn>(GetProcAddress(mods[i], "vise_core_get_ui_bridge"));
+    }
+    UiBridge b{};
+    if (!get || !get(&b, sizeof b) || b.size < offsetof(UiBridge, draw_line) || !b.draw_rect) {
+        if (g_log) g_log("radio HUD: VISE's draw bridge isn't available; the HUD uses its own windows");
+        return nullptr;
+    }
+    g_core_bridge = b;
+    g_bridge = &g_core_bridge;
+    g_reload_fonts = true;
+    if (g_log) g_log("radio HUD: VISE overlay bound (HUD callback)");
+    install_size_watch_once();
+    return &g_core_bridge;
+}
+
+void VISE_CALL hud_frame(void*, const void*)
+{
+    if (g_luau_bound.load()) return;   // vise-luau forwards its bridge and calls the draw itself
+    const UiBridge* b = core_bridge();
+    if (!b) return;
+    __try {
+        const bool ok = bridge_draw(b);
+        g_bridge_frame_ms = ok ? GetTickCount64() : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_bridge_frame_ms = 0;
+    }
+}
+} // namespace
+
+void overlay_bind_vise_hud(const vise_host_api_v1* host)
+{
+    if (!host || host->abi_major != 1 || host->abi_minor < 4 || host->size < kHudOffset + sizeof(HudOps) ||
+        !host->query_capability)
+        return;
+    int32_t present = 0;
+    if (host->query_capability(host->ctx, {"overlay_draw", 12}, &present) != VISE_OK || !present) return;
+    HudOps ops{};
+    std::memcpy(&ops, reinterpret_cast<const unsigned char*>(host) + kHudOffset, sizeof ops);
+    if (!ops.add || !ops.remove) return;
+    if (ops.add(host->ctx, &hud_frame, nullptr, &g_hud) != VISE_OK) {
+        if (g_log) g_log("radio HUD: VISE refused the HUD callback; the HUD uses its own windows");
+        return;
+    }
+    g_hud_ctx = host->ctx;
+    g_hud_ops = ops;
+}
+
+void overlay_unbind_vise_hud()
+{
+    if (g_hud_ops.remove && g_hud.id) g_hud_ops.remove(g_hud_ctx, g_hud);
+    g_hud = {};
+    g_hud_ops = {};
+    if (g_bridge.load() == &g_core_bridge) g_bridge = nullptr;
+}
+} // namespace fm

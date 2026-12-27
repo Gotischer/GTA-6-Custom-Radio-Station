@@ -1,5 +1,168 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
-Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTube Music playlists, your Plex server, or Spotify on it.
+Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTube Music playlists, SoundCloud links, your Plex or Subsonic server, Spotify, Apple Music or TIDAL on it.
+
+### New in 1.9.3
+
+**Works with VISE 0.9.** Built for VISE 0.9.1, the newest, and still runs on VISE 0.4.0 and newer. Nothing else changed.
+
+- **Custom Radio Settings opened the game's own Settings on VISE 0.9.** The Custom Radio Settings row in the pause menu opens Custom Radio's page again. Fixes issue #109, reported by xCrimin4L, and issue #114, reported by georgechehoff-droid. Thanks to gcardoso93 (PR #123).
+- **The Now Playing card and bar were too small, in the wrong font, on VISE 0.5 and newer.** They now look the same on every VISE (PR #123, gcardoso93).
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or newer**, choose **[2] Custom Radio only** at the VISE prompt, or **[1]** to update VISE to 0.9.1 too. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.9.3/README.md#install-or-update)
+
+<details>
+<summary>Previous release (1.9.2)</summary>
+
+### New in 1.9.2
+
+**Built for VISE 0.8.0.** Still runs on VISE 0.4.0 and newer.
+
+**Fixes**
+
+- **Stuck at "loading shaders" on Larp City.** The mod put your station logo on the wheel by hooking how the game reads its files, which is also how its shaders load. Where VISE can show pictures (VISE 0.4 and newer) the logo now goes through VISE, and the mod no longer touches the game's file reads. Fixes issue #101, reported by timmmyyyyyyy.
+- **Music over phone calls.** Custom now pauses while a call is connected and carries on when it ends (needs VISE 0.7 or newer). Fixes issue #100, reported by enenlxs.
+- **No sound on a bicycle, again.** Besides bicycles, any vehicle the game says has no radio now counts as being on foot, so headphones keep playing Custom. Fixes issue #96, reported by VariAres325.
+- **Chinese, Japanese and Korean song titles** showed as "?" in the Now Playing card. Text that VISE's fonts don't have is now drawn by Windows. Fixes issue #103, reported by Leo131Reo.
+- **Kerosene's menu closing by itself and scrolling too fast.** Kerosene was loading twice: through VISE and from its own copy in `mods`. When Kerosene runs through VISE, the installer now offers to move the copy in `mods` aside, so it loads once. Fixes issue #104, reported by PrinceRegen.
+- **Custom Radio Settings on Larpcity.** Larpcity's pause menu has no room for the Custom Radio Settings row. When that happens, the settings panel opens at the lower left of the pause menu instead, or with **F7**, and `radio.log` says why. Issue #93, reported by MrRobotA.
+- **Spotifast Soloist plays through the in-game radio** (thanks to batbatb, PR #99), with the car's volume, muffling and distance, instead of straight from Windows.
+
+**New**
+
+- **Remember song position.** Turn on **Sources → Remember song position** (`remember_position=1`) and after a restart Custom starts on the song you were on, where you left it. Works for your music folder, YouTube and SoundCloud, Plex and Subsonic. Off by default. Issue #94, requested by stableneo.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or newer**, choose **[2] Custom Radio only** at the VISE prompt. Your music, settings and links stay in place; the new settings are added to `radio.ini` with their defaults. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.9.2/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (1.9.1)</summary>
+
+### New in 1.9.1
+
+**Built for VISE 0.7.1.** Still runs on VISE 0.4.0 and newer.
+
+**Fixes**
+
+- **Controls and song bar off screen.** When the game renders at a higher resolution than its window, the mod drew its HUD at the game's size, so the controls and bar ended up on the far right or off screen. It now uses the size VISE draws at. Fixes issue #66, reported by xCrimin4L, and issue #90, reported by afflictionz96-ui.
+- **Crash at start.** The mod could hook the game's frame twice and end up calling itself, crashing the game right away. Fixes issue #86 (Larp 1.3.1), reported by timmmyyyyyyy.
+- **Custom on a bicycle.** A bicycle has no radio of its own, so riding one now counts as being on foot: headphones keep playing Custom and the wheel controls work. Fixes issue #87, reported by vendetta7v7, and issue #85, reported by VariAres325.
+- **No more cut-outs on Custom** (thanks to gcardoso93, PR #82, and MathGus, PR #75). Custom's hidden game track is now one long show, so it rarely changes, and when it does your music carries on without a gap. Turning the radio on buffers first, and Spotify stays in step. Fixes issue #30, reported by CladInShadows99.
+- **YouTube titles in your language, and umlauts.** Titles come in the language Windows uses, and accented letters (ä, ö, ü, é) show correctly in the Now Playing card. Issue #81, reported by WulfmanGer.
+- **Repeat on a shared button** (thanks to FallenShoe01, PR #76). Holding a button that repeat shares with the wheel turns repeat on once instead of on and off again. Repeat has its own hold time (`repeat_hold_seconds`), and the controls presets now set every repeat shortcut.
+
+**New**
+
+- **Cover art in the Now Playing card** (thanks to Lem4d, PR #78), from the song file, YouTube, Plex, Spotify, Apple Music or TIDAL. Issue #77, requested by Lem4d.
+- **Subsonic servers** (thanks to jurrebuunk, PR #92): Navidrome, Gonic, Airsonic and others as a source, set up in `subsonic.ini`.
+- **Off logo** (thanks to jurrebuunk, PR #91). Put `logo-off.png` next to your logo and the wheel shows it while Custom isn't playing.
+- **Spotify in the car for `game_sound=0`** (thanks to PsyliSapien, PR #89): optionally pick Spotify every time you get in a car, keep it paused across cars, and double-tap Y as you get out to keep hearing it near the car. All off unless you turn them on, except double-tap Y.
+- **Kerosene and Custom Radio together.** The installer can now install Kerosene through VISE, so both load from the same launcher: answer **y** when it asks (it's no unless you do), or use `/kerosene`. If Kerosene's own installer already replaced VISE's loader, which stops VISE and Custom Radio from loading, the installer offers to put VISE's back. Issue #59, requested by willbasic, and issue #79, reported by CladInShadows99.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or newer**, choose **[2] Custom Radio only** at the VISE prompt. Your music, settings and links stay in place; the new settings are added to `radio.ini` with their defaults. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.9.1/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (1.9.0)</summary>
+
+### New in 1.9.0
+
+**Built for VISE 0.6**
+
+- **Settings save again on VISE 0.6.** VISE 0.6 stops running mods while the pause menu is open, so changes made in **Pause → Custom Radio Settings** were thrown away and some settings couldn't be selected. The settings page now keeps working while the game is paused. Fixes issue #70 (settings not saving), reported by 123vrt, and issue #64 (can't turn off Spotify), reported by FumikoAki.
+- **Rename your station with a controller.** **Station name** now has the same **Character** picker as the number settings: choose a character, then **Insert character**. Typing on the keyboard and **Paste name** still work.
+- Built with the VISE 0.6.2 SDK. Still runs on VISE 0.4.0 and newer. The installer installs the latest VISE for new setups.
+
+**New**
+
+- **Synced lyrics** (thanks to seangit78, PR #74). Turn on **Appearance → Show lyrics** to see the line being sung at the bottom of the screen, for every source on Custom. Lyrics come from LRCLIB. It's off by default. Position, size and colours can be changed in `radio.ini`.
+- **SoundCloud links.** Add a SoundCloud track, set or artist page the same way as a YouTube link (**Sources → YouTube Links → Add copied link**, or in `youtube.txt`). Songs are played and saved like YouTube songs. Issue #52, requested by Based666.
+- **Spotifast** works as the Spotify source. Issue #65, requested by willbasic.
+- **Spotify and TIDAL from the Microsoft Store** are found now. They were hidden as "not installed". Fixes issue #62, reported by nopr0bl3m.
+- **SHADDER** runner support in the installer. Issue #61, requested by ruanzera1.
+- **Repeat has its own button in the controls presets** (thanks to FallenShoe01, PR #69). The Xbox, DualSense and Automatic presets repeat on a held **X / Square** on the radio wheel, and the Keyboard preset on **[**, so repeat no longer shares R3 with play / pause. The Custom preset keeps your own bindings.
+- **Linux / Proton** (thanks to MathGus): no more crash at startup and readable HUD text (PR #71), and Spotify on Linux through a small helper program (PR #73, see `linux-bridge\README.txt`).
+
+**Fixes**
+
+- **Custom only plays for radios that are really on Custom** (thanks to MathGus, PR #72). Cars and places with Custom turned off in the world no longer play your music. Fixes issue #53, reported by poobguy7.
+- **Music jumping ahead after a short cut.** When the game switches Custom's song, your music now carries on from where it was. Should help issue #30 (music cuts out momentarily), reported by CladInShadows99.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0, 0.5.x or 0.6.x**, choose **[2] Custom Radio only** at the VISE prompt. Your music, settings and links stay in place; the new settings are added to `radio.ini` with their defaults. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.9.0/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (1.8.0)</summary>
+
+### New in 1.8.0
+
+**New sources**
+
+- **Apple Music** (thanks to kacperkaluza, PR #45). Turn it on under **Sources**. The Apple Music app or web player plays on Custom, heard through the game like your own music, with its own settings under **Advanced → Apple Music**.
+- **TIDAL** (thanks to Gotischer, PR #43). The TIDAL app plays on Custom the same way. Fixes issue #41 (TIDAL support?), requested by PS1. Streaming sources whose app isn't installed are now hidden.
+
+**Repeat a song** (issue #57, requested by Andrejkrutoi)
+
+- **Hold R3 on the radio wheel** for 2 seconds to repeat the song that's playing. Hold it again to stop. Skipping to another song or changing source stops it too.
+- **Repeat times** on the first Settings page sets how many more times it plays (default 1; 0 = until you stop it). Then the next song plays.
+- Works on local music, YouTube, Plex, Spotify, Apple Music and TIDAL.
+- R3 can share with play / pause (the Xbox, PlayStation and Automatic presets put play / pause there): a quick press plays or pauses, a hold repeats.
+- Optional keyboard and anytime controller buttons for it under **Controls** and **Advanced**.
+
+**Controls presets** (thanks to FallenShoe01, PR #58)
+
+- **One setting for every shortcut.** Choose **Controls preset** at the top of **Settings → Controls** (Automatic, Xbox, DualSense or Keyboard), then restart the game. Custom, the default, keeps your own bindings. It's also `controls_preset` in `radio.ini`.
+- **Built for the hold D-pad Left wheel.** The controller presets keep everything under your right thumb: tap Menu / View (Options / Create) for the next or previous song, hold them for 4 seconds for the next or previous source, hold RS (R3) for 2 seconds to play or pause, and use Y / B (Triangle / Circle) for volume. The D-pad, bumpers and A / Cross stay with the game.
+- **Adjustable hold times** under **Controls → Controller - Radio wheel**, next to the new hold buttons, and the controls box shows them, for example **Next source (hold 4s)**. Holds work in a car and on foot, with headphones or at a speaker.
+- **Keyboard preset for any keyboard.** `=` / `-` songs and `.` / `,` sources (GTA V's song and station keys), **P** play / pause, `0` / `9` volume, O / U seek. No Pause, Home, End or Page keys needed, so it works on 60% keyboards, and it stays clear of the Vodka runner's keys.
+- **`auto` follows your device.** Keyboard keys and controller buttons work together, and the controls box switches to the device you used last. The `keyboard` preset no longer shows R2 / L2 in the controls box or beside the seek bar.
+
+**YouTube preload** (thanks to FallenShoe01, PR #58)
+
+- **Preload** under **Advanced → YouTube** saves a big playlist's upcoming songs as soon as its source starts, so skipping plays at once instead of waiting for each song to stream. Choose **Songs** (how many) or **Size** (how much, up to your cache size), and the mod then goes back to saving just the next few songs. Songs you already have count toward it.
+- **Shuffle and Custom on/off stay yours.** Presets no longer lock them: assign a key or button any time.
+- **No more flickering wheel in the car.** At a low frame rate the car wheel overlay closed and reopened several times a second, and wheel taps were sometimes lost. It now stays open while the game shows the wheel.
+- **Volume keys show the volume.** The bar appears on the open wheel, or a short note when it's closed.
+- **Keyboard keys with headphones.** On foot, song, source and pause keys no longer get ignored for a few seconds between songs.
+- `radio.log` now shows how long each YouTube download took, or why it failed: `youtube: saved … in 6.2 s (4.1 MiB)`.
+
+**More new things**
+
+- **Separate Custom Radio chance for cars and for places.** `car_share` and `place_share` in `radio.ini` set how often passing cars and shops / bars / clubs play Custom (0-100). Unset, both follow `world_share` as before. Requested in issue #55 by etrashbin1-stack.
+- **Shortcuts in the music folder.** Put a Windows shortcut to a folder kept elsewhere in `music` and its songs play on Custom, without copying them. Up to 100,000 songs now (was 20,000). Fixes issue #49 (local files not pulling), reported by henrythe12.
+- **"Shuffle on / off" shows on screen** when you press the shuffle button. Issue #56, asked by poobguy7: shuffle can be toggled with `key_shuffle` / `pad_shuffle` (Settings → Controls).
+- **Runs under Kelvaroq** too (thanks to Gotischer, PR #44).
+
+**Fixes**
+
+- **Music cutting out for a few seconds and coming back.** Custom's music is now kept flowing to the game by how much the game has left, not by Windows' audio device, so a stall in the device no longer starves it. Fixes issue #30, reported by CladInShadows99.
+- **Custom didn't start when you turned it on**, and Spotify didn't start at a speaker on foot (thanks to Gotischer, PR #44). Fixes issue #36, reported by noRynx; should also fix issue #48 (Spotify playback doesn't continue), reported by poobguy7.
+- **Controls box and Now Playing card missing with `renderer=window`** (fullscreen, or when the game isn't the active window). They now draw through VISE's own HUD. Fixes issue #37, reported by ylbela; may also help issue #60 (radio wheel HUD going wrong next to the WorldSmith mod menu), reported by xHeuZx.
+- **Spotify stayed paused** after you paused and played again quickly. It plays again now.
+- **One press, one change:** a button set as both the anytime and the wheel play / pause no longer pauses and plays again at once.
+- **Linux / Proton:** the game counts as focused under Wine, and the plugin now builds with GCC / Clang toolchains for Wine (thanks to Tyaaa-aa, PR #38 and PR #39). Part of issue #33.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or 0.5.x**, choose **[2] Custom Radio only** at the VISE prompt. Your music, settings and links stay in place; the new settings are added to `radio.ini` with their defaults. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.8.0/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (1.7.3)</summary>
+
+### 1.7.3 — Native radio settings on VISE 0.5.0
+
+- Open **Pause → Custom Radio Settings** after your save loads. On VISE 0.5.0 the radio now uses the game's settings screen instead of the separate panel when the native screen is available.
+- The radio waits for the first game script tick before adding its entry. This avoids a loading crash seen when registering the entry during startup.
+- **Back** returns to **Custom Radio Settings**. Select it again without closing Pause. The ordinary **Settings** entry still opens the game's preferences.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or 0.5.0**, choose **[2] Custom Radio only** at the VISE prompt. You don't need to switch VISE versions. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.3/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (1.7.2)</summary>
 
 ### 1.7.2 — VISE compatibility, radio HUD and installer fixes
 
@@ -21,6 +184,8 @@ On Frontier, leave the integrated host enabled and turn off the built-in radio b
 **Updating:** Extract the whole ZIP outside your runner folder and run its installer, or use the standalone installer for the latest public release. Updates keep your settings, music and links. The new [installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.2/README.md#install-or-update) and the ZIP's `README.txt` cover both options.
 
 The build now checks pause-menu compatibility against the pinned VISE 0.4.0 source. This doesn't test future VISE versions. Audio cuts, crackling and Linux/Proton compatibility remain under investigation.
+
+</details>
 
 <details>
 <summary>Previous releases (1.7.1 and 1.7.0)</summary>

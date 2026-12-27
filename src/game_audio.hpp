@@ -31,6 +31,10 @@ size_t game_audio_station_count();
 uint32_t game_audio_station_hash(size_t i);
 // Song lengths in seconds (0 = none), from AUDIO::_GET_CURRENT_TRACK_DURATION, every game tick.
 void game_audio_set_lengths(float custom, const float* stations, size_t n);
+// Time left in Custom's hidden song (AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING), every game tick.
+void game_audio_set_custom_left(float seconds);
+// Long show: the station whose show is Custom's hidden track (0 = none), so the show starting again is held too.
+void game_audio_set_long_show(uint32_t station_hash);
 
 // Your music, from the radio engine's worker: interleaved stereo at `rate`, already at its volume.
 void game_feed_push(const int16_t* stereo, size_t frames, unsigned rate, float gain);
@@ -38,8 +42,18 @@ void game_feed_push(const int16_t* stereo, size_t frames, unsigned rate, float g
 void game_feed_set_boost_db(float db);
 // Song change / skip: streams drop what they have not played yet and go straight to the new audio.
 void game_feed_flush();
+// How much of your music (frames at 48 kHz) the game has left to read on the stream that reads
+// furthest ahead; -1 when no stream of the game plays Custom right now.
+long long game_feed_depth();
+// Music buffered past where the game last read it, while that was under 10 s ago; -1 otherwise. Between
+// two of the game's streams (it switched Custom's song) the player holds at this, so nothing is skipped.
+long long game_feed_hand_depth();
 // The feed is a live source (Spotify recorded as it plays): the game reads it further behind.
 void game_feed_set_live(bool on);
+// How loud the next moment of your music on Custom is against the 3 s before it: 0 = silent, 1 = the same.
+float game_feed_ahead();
+// Custom's hidden song was just made to jump: its new stream stays silent until it is recognized.
+void game_audio_song_sent();
 // Custom is heard right now (your car on Custom, or a speaker near you): its DJ voice is silenced.
 void game_audio_set_custom_playing(bool on);
 // True if a Custom stream got your music within the last `ms` milliseconds.

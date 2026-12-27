@@ -1,0 +1,68 @@
+name: Bug report
+description: Something in GTA6 Custom Radio doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Your **radio.log** is required: without it most problems can't be found.
+        It's in your VISE `plugins` folder, inside the **gta6-custom-radio** folder (next to `gta6-custom-radio.asi`).
+        Play until the problem happens, close the game, then take the log.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mod version
+      placeholder: "1.9.2"
+    validations:
+      required: true
+  - type: input
+    id: runner
+    attributes:
+      label: Runner and VISE version
+      description: For example Larp 1.3, dilih-stable 1.4.1, vodka, ViceMods 6, SHADDER, and the VISE version.
+      placeholder: "dilih-stable 1.4.1, VISE 0.6.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Music source
+      multiple: true
+      options:
+        - Music folder (my own files)
+        - YouTube / SoundCloud links
+        - Spotify
+        - Apple Music
+        - TIDAL
+        - Plex
+        - Doesn't matter / all of them
+  - type: dropdown
+    id: input
+    attributes:
+      label: Controls
+      options:
+        - Controller
+        - Keyboard and mouse
+        - Both
+  - type: textarea
+    id: log
+    attributes:
+      label: radio.log
+      description: >-
+        Drag radio.log from the gta6-custom-radio folder into this box and wait for the upload to finish.
+        (You can also open it in Notepad, select all with Ctrl+A and paste it here, if it isn't too long.)
+      placeholder: Drag radio.log here
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Screenshots
+      description: Screenshots or a short video help too (optional).
