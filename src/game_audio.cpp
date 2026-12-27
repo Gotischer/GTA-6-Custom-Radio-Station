@@ -182,6 +182,60 @@ unsigned g_in_rate = 0;
 double g_in_pos = 1.0;             // resampler read position in g_work
 std::vector<float> g_work;         // last 3 input frames, then the new ones (stereo)
 
+// ---- wave player ----
+// The radio's audio is decoded by the wave player's GenerateFrame (vtable slot 0), not by XApuEnqueueCommand:
+// under VISE the enqueue hook is never called, so Custom's audio is mixed in here instead. Each mixer tick the
+// game asks every playing wave player for 256 frames; once it has decoded its own song, the channel buffers it
+// filled are overwritten with ours.
+using GenerateFn = size_t (*)(void* wp);
+GenerateFn g_wp_next = nullptr;
+uintptr_t g_image_base = 0;
+std::atomic<unsigned long long> g_wp_calls{0}, g_wp_filled{0};
+uint64_t g_wp_cursor = 0;   // under g_ring_mu
+uint32_t g_wp_tick = 0;     // the mixer tick g_wp_block was built for, under g_ring_mu
+float g_wp_block[512];      // one tick's 256 stereo frames, shared by every wave player of that tick
+
+size_t hooked_generate(void* wp)
+{
+    ++g_wp_calls;
+    const size_t r = g_wp_next ? g_wp_next(wp) : 0;
+    if ((r & 0xff) == 0 || !g_custom_playing.load() || !g_image_base) return r;
+    auto* g = *reinterpret_cast<uint8_t**>(g_image_base + 0xa923120);   // the mixer
+    if (!g) return r;
+    auto* ob = *reinterpret_cast<uint8_t**>(g + 0x28);                  // its channel buffers
+    if (!ob) return r;
+    auto* audio = *reinterpret_cast<uint8_t**>(g_image_base + 0xa924088);
+    if (!audio) return r;
+    auto* w = static_cast<uint8_t*>(wp);
+    const uint16_t ch = std::min<uint16_t>(*reinterpret_cast<uint16_t*>(w + 0x78), 8);
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    // Several wave players are asked for the same tick: build its block once, or the cursor would advance
+    // once per wave player and the music would run at a multiple of its speed.
+    const uint32_t tick = *reinterpret_cast<uint32_t*>(audio + 0x1548);
+    if (tick != g_wp_tick) {
+        if (g_written < 256 || g_wp_cursor + 256 > g_written) {
+            g_wp_cursor = g_written > kRing ? g_written - kRing / 2 : 0;   // fell behind: start again
+        }
+        for (size_t k = 0; k < 256; ++k) {
+            const size_t idx = static_cast<size_t>((g_wp_cursor + k) % kRing) * 2;
+            g_wp_block[k * 2] = g_ring[idx];
+            g_wp_block[k * 2 + 1] = g_ring[idx + 1];
+        }
+        g_wp_cursor += 256;
+        g_wp_tick = tick;
+        ++g_wp_filled;
+    }
+    for (uint16_t i = 0; i < ch; ++i) {
+        const uint16_t slot = *reinterpret_cast<uint16_t*>(w + 0x08 + 2 * i);
+        if (slot == 0xffff) continue;
+        auto* dst = reinterpret_cast<float*>(ob + static_cast<size_t>(slot) * 0x400);
+        for (size_t k = 0; k < 256; ++k)
+            dst[k] = ch == 1 ? 0.5f * (g_wp_block[k * 2] + g_wp_block[k * 2 + 1])
+                             : g_wp_block[k * 2 + (i & 1)];
+    }
+    return r;
+}
+
 // ---- decode streams ----
 struct Stream {
     bool have_prev = false;
@@ -864,6 +918,25 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
         return false;
     }
     g_on = true;
+    // The wave player's GenerateFrame: where the radio's audio is actually decoded. Without this hook Custom's
+    // music is never substituted under VISE, because the enqueue slot is not on the game's path.
+    {
+        g_image_base = reinterpret_cast<uintptr_t>(base);
+        auto** vt = reinterpret_cast<void**>(base + 0x65f4e20);
+        auto* want = reinterpret_cast<void*>(base + 0x34eb0);
+        if (readable(vt, sizeof(void*), false) && *vt == want) {
+            g_wp_next = reinterpret_cast<GenerateFn>(*vt);
+            void* old = nullptr;
+            if (patch(vt, reinterpret_cast<void*>(&hooked_generate), &old)) {
+                log("game-sound: wave player hook in (vtable rva 0x65f4e20); Custom's audio is mixed there");
+            } else {
+                log("game-sound: cannot patch the wave player's vtable slot at %p", (void*)vt);
+            }
+        } else {
+            log("game-sound: wave player vtable slot 0 holds %p, expected %p; not hooked",
+                vt ? *vt : nullptr, want);
+        }
+    }
     log("game-sound: on (%zu fingerprints, %zu songs); Custom is heard through the game's own sound", g_index.size(), kItems);
     {
         std::wstring dj = index_path;
