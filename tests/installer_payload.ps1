@@ -16,7 +16,7 @@ try {
         $code.Substring($pos + $marker.Length), [ref]$tokens, [ref]$errors)
     if ($errors) { throw $errors[0] }
     foreach ($name in 'Copy-ModFiles','Get-InstalledModVersion','Get-VersionText','New-WorkDir','Find-ModPayload','Get-RadioLayout','Test-RadioLayout','Install-Mod','Get-ViseState','Select-ViseMode','Set-LarpMnk',
-            'Invoke-Install','Invoke-Uninstall','Repair-ViseLoader','Remove-KeroseneLeftovers','Resolve-RunnerDir','Get-RunnerExesInDir') {
+            'Invoke-Install','Invoke-Uninstall','Repair-ViseLoader','Test-ViseLoader','Get-ExeFilesSafe','Test-LocalFolder','Remove-KeroseneLeftovers','Resolve-RunnerDir','Get-RunnerExesInDir') {
         $fn = $ast.Find({ param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         }, $false)
@@ -155,7 +155,7 @@ try {
     if (Get-ChildItem -LiteralPath $package -Recurse -Filter 'radio-menu-window.exe') { throw 'Obsolete window helper in ZIP' }
     Copy-ModFiles $package $target
     $files = @('LICENSE-NativeUI.txt','LICENSE-MinHook.txt','SOURCE.txt','README.txt')
-    foreach ($f in $files + @('radio.ini','youtube.txt','custom-index.lsix','dj-index.lsix','..\gta6-custom-radio.asi')) {
+    foreach ($f in $files + @('radio.ini','youtube.txt','..\gta6-custom-radio.asi')) {
         if (!(Get-Item -LiteralPath (Join-Path $data $f)).Length) { throw "Missing or empty: $f" }
     }
     foreach ($license in @('LICENSE-NativeUI.txt','LICENSE-MinHook.txt')) {
@@ -383,6 +383,21 @@ try {
     if ((Test-RadioLayout (Get-RadioLayout $nerr.FullName)) -or (Get-Content "$nerr\xinput1_4.dll") -ne 'existing loader') {
         throw 'Unattended install risked replacing the loader'
     }
+    # VISE's own loader left without the rest of VISE (a runner update kept it and its backup, #143): VISE repairs it.
+    $left=New-Item -ItemType Directory -Path "$root\Leftover\bin" -Force
+    Set-Content "$left\xinput1_4.dll" 'MZ vise_xinput_proxy_marker'
+    Set-Content "$left\xinput1_4.dll.pre-vise.bak" 'the runner''s own loader'
+    if (!(Test-ViseLoader "$left\xinput1_4.dll") -or (Test-ViseLoader "$nerr\xinput1_4.dll")) { throw 'VISE loader not told apart' }
+    if (!(Test-RadioLayout (Get-RadioLayout $left.FullName))) { throw 'Stopped on VISE''s own leftover loader' }
+    # The runner search finds .exe files a few folders down and keeps going past folders it can't read (#143 follow-up).
+    $tree=New-Item -ItemType Directory -Path "$root\Search\a\b" -Force
+    Set-Content "$tree\vodka.exe" 'x'
+    New-Item -ItemType Directory -Path "$root\Search\a\b\c\d\e\f" -Force | Out-Null
+    Set-Content "$root\Search\a\b\c\d\e\f\deep.exe" 'x'
+    $found=@(Get-ExeFilesSafe "$root\Search" 5 | ForEach-Object { $_.Name })
+    if ($found -notcontains 'vodka.exe' -or $found -contains 'deep.exe') { throw "Runner search: $($found -join ',')" }
+    if (@(Get-ExeFilesSafe "$root\NotThere" 5).Count -ne 0) { throw 'Runner search on a missing folder' }
+    if (!(Test-LocalFolder "$root\Search") -or (Test-LocalFolder '\\nas\share') -or (Test-LocalFolder "$root\NotThere")) { throw 'Local folder check' }
     $line = ($code -split '\r?\n' | Where-Object { $_ -match '^\$LARP_EXES\s*=' } | Select-Object -First 1)
     $LARP_EXES = [regex]::Matches($line, "'([^']+\.exe)'") | ForEach-Object { $_.Groups[1].Value }
     $Interactive = $false

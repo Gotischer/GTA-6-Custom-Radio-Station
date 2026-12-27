@@ -1,4 +1,5 @@
 // youtube.cpp  --  YouTube / YouTube Music playlists for the Custom station (see youtube.hpp).
+#include "unzip.hpp"
 #include "youtube.hpp"
 #include "json_lite.hpp"
 #include "server_music.hpp"
@@ -132,32 +133,66 @@ HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, 
     return pi.hProcess;
 }
 
-// Starts cmd hidden with stdout on a pipe; returns the process and the pipe's read end.
-bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
+// Starts cmd hidden with stdout on a pipe; returns the process and the pipe's read end. With err_read, stderr goes
+// to a second pipe (its read end there; the caller must keep reading it), else nowhere.
+bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read, HANDLE* err_read = nullptr)
 {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
+    HANDLE rd = nullptr, wr = nullptr, erd = nullptr, ewr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = open_nul();
-    const HANDLE p = start_hidden(cmd, nullptr, wr, nul);
+    if (err_read && CreatePipe(&erd, &ewr, &sa, 1 << 16)) SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = ewr ? nullptr : open_nul();
+    const HANDLE p = start_hidden(cmd, nullptr, wr, ewr ? ewr : nul);
     CloseHandle(wr);
+    if (ewr) CloseHandle(ewr);
     if (nul) CloseHandle(nul);
-    if (!p) { CloseHandle(rd); return false; }
+    if (!p) { CloseHandle(rd); if (erd) CloseHandle(erd); return false; }
     proc = p;
     out_read = rd;
+    if (err_read) *err_read = erd;
     return true;
 }
 
-// Runs cmd and returns its stdout (and exit code). Gives up after timeout_ms.
-bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* code = nullptr)
+// What a tool said went wrong, for the log: its last "ERROR:" line, else its last line (at most 300 characters).
+std::string tool_error(const std::string& err)
 {
-    HANDLE proc, rd;
+    std::string last, error;
+    size_t at = 0;
+    while (at < err.size()) {
+        size_t end = err.find_first_of("\r\n", at);
+        if (end == std::string::npos) end = err.size();
+        std::string line = err.substr(at, end - at);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (!line.empty()) { last = line; if (line.rfind("ERROR:", 0) == 0) error = line; }
+        at = end + 1;
+    }
+    std::string s = error.empty() ? last : error;
+    if (s.size() > 300) s = s.substr(0, 297) + "...";
+    return s;
+}
+
+// Runs cmd and returns its stdout (and exit code, and the end of its stderr with err). Gives up after timeout_ms.
+bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* code = nullptr, std::string* err = nullptr)
+{
+    HANDLE proc, rd, erd = nullptr;
     out.clear();
-    if (!spawn(cmd, proc, rd)) return false;
+    if (err) err->clear();
+    if (!spawn(cmd, proc, rd, err ? &erd : nullptr)) return false;
+    // stderr is read as it comes (a full pipe would stall the tool); only its end is kept.
+    auto drain_err = [&] {
+        char b[4096];
+        DWORD a = 0, n = 0;
+        while (erd && PeekNamedPipe(erd, nullptr, 0, nullptr, &a, nullptr) && a &&
+               ReadFile(erd, b, std::min<DWORD>(a, sizeof b), &n, nullptr) && n) {
+            err->append(b, n);
+            if (err->size() > 16384) err->erase(0, err->size() - 8192);
+        }
+    };
     const ULONGLONG t0 = GetTickCount64();
     char buf[65536];
     for (;;) {
+        drain_err();
         DWORD avail = 0;
         if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;   // writer closed
         if (avail) {
@@ -179,34 +214,103 @@ bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* cod
     DWORD c = 1;
     WaitForSingleObject(proc, 2000);
     GetExitCodeProcess(proc, &c);
+    drain_err();
     if (code) *code = c;
     CloseHandle(rd);
+    if (erd) CloseHandle(erd);
     CloseHandle(proc);
     return true;
 }
 
 // YouTube's titles in the language of Windows: without it YouTube answers in English and shows a translated
 // title where the uploader gave one, so German videos came with English titles (issue #81).
+// yt-dlp takes only YouTube's own language codes (case-sensitive) and stops with an error on any other, which left
+// every playlist empty on Traditional Chinese Windows ("zh-Hant", issue #138). So Windows' language is matched to
+// that list, and nothing is passed when it isn't in it.
+static const wchar_t* const kYoutubeLangs[] = {
+    L"af", L"az", L"id", L"ms", L"bs", L"ca", L"cs", L"da", L"de", L"et", L"en-IN", L"en-GB", L"en", L"es",
+    L"es-419", L"es-US", L"eu", L"fil", L"fr", L"fr-CA", L"gl", L"hr", L"zu", L"is", L"it", L"sw", L"lv", L"lt",
+    L"hu", L"nl", L"no", L"uz", L"pl", L"pt-PT", L"pt", L"ro", L"sq", L"sk", L"sl", L"sr-Latn", L"fi", L"sv", L"vi",
+    L"tr", L"be", L"bg", L"ky", L"kk", L"mk", L"mn", L"ru", L"sr", L"uk", L"el", L"hy", L"iw", L"ur", L"ar", L"fa",
+    L"ne", L"mr", L"hi", L"as", L"bn", L"pa", L"gu", L"or", L"ta", L"te", L"kn", L"ml", L"si", L"th", L"lo", L"my",
+    L"ka", L"am", L"km", L"zh-CN", L"zh-TW", L"zh-HK", L"ja", L"ko"
+};
+
+static bool youtube_lang_known(const std::wstring& code)
+{
+    for (const wchar_t* c : kYoutubeLangs)
+        if (code == c) return true;
+    return false;
+}
+
+// Windows' language tag ("de-DE", "zh-Hant-TW", "sr-Latn-RS"...) as one of YouTube's codes, or "" for none.
+static std::wstring youtube_lang_code(const std::wstring& tag)
+{
+    std::vector<std::wstring> part;
+    for (size_t at = 0; at <= tag.size();) {
+        const size_t dash = std::min(tag.find(L'-', at), tag.size());
+        part.push_back(tag.substr(at, dash - at));
+        at = dash + 1;
+    }
+    const std::wstring lang = part.empty() ? L"" : part[0];
+    std::wstring script, region;
+    for (size_t i = 1; i < part.size(); ++i) {
+        if (part[i].size() == 4) script = part[i];
+        else if (part[i].size() == 2 || part[i].size() == 3) region = part[i];
+    }
+    std::wstring code;
+    if (lang == L"zh") {
+        if (region == L"HK") code = L"zh-HK";
+        else if (region == L"TW" || region == L"MO" || script == L"Hant") code = L"zh-TW";
+        else code = L"zh-CN";
+    } else if (lang == L"he") code = L"iw";
+    else if (lang == L"nb" || lang == L"nn") code = L"no";
+    else if (lang == L"sr" && script == L"Latn") code = L"sr-Latn";
+    else if (lang == L"pt" && region == L"PT") code = L"pt-PT";
+    else if (lang == L"fr" && region == L"CA") code = L"fr-CA";
+    else if (lang == L"es" && region == L"US") code = L"es-US";
+    else if (lang == L"es" && !region.empty() && region != L"ES") code = L"es-419";   // Latin America
+    else if (lang == L"tl") code = L"fil";
+    else code = lang;
+    if (code.empty() || code == L"en" || !youtube_lang_known(code)) return std::wstring();   // English: YouTube's default
+    return code;
+}
+
 std::wstring youtube_lang_arg()
 {
     static const std::wstring arg = [] {
         wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
         if (!LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0))
             return std::wstring();
-        std::wstring tag = name;   // "de-DE", "zh-TW", ...
-        std::wstring lang = tag.substr(0, tag.find(L'-'));
-        if (lang == L"zh") lang = (tag == L"zh-TW" || tag == L"zh-HK" || tag == L"zh-MO") ? L"zh-Hant" : L"zh-Hans";
-        if (lang.empty() || lang == L"en" || lang.size() > 8 ||
-            lang.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzHantHans-") != std::wstring::npos)
-            return std::wstring();   // English is YouTube's default anyway
-        return L" --extractor-args " + q(L"youtube:lang=" + lang);
+        const std::wstring code = youtube_lang_code(name);
+        return code.empty() ? std::wstring() : L" --extractor-args " + q(L"youtube:lang=" + code);
     }();
     return arg;
 }
 
+// yt-dlp.exe unpacks itself into a temporary folder each time it starts, and under Wine / Proton its safety check
+// refuses that folder ("Security validation failure: unexpected name of application's home directory", #147). There,
+// yt-dlp's unpacked Windows build (yt-dlp_win.zip, a folder with yt-dlp.exe) is used instead, and also anywhere the
+// single exe has shown that error.
+bool on_wine()
+{
+    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    return wine;
+}
+std::atomic<bool> g_unpacked_ytdlp{false};   // the single exe failed that check here
+bool use_unpacked_ytdlp() { return on_wine() || g_unpacked_ytdlp.load(); }
+std::wstring ytdlp_dir() { return g_tools + L"\\yt-dlp-win"; }
+std::wstring ytdlp_exe() { return use_unpacked_ytdlp() ? ytdlp_dir() + L"\\yt-dlp.exe" : g_tools + L"\\yt-dlp.exe"; }
+// The single exe's error under Wine: from now on the unpacked build (downloaded at the next use).
+void note_ytdlp_error(const std::string& text)
+{
+    if (text.find("Security validation failure") != std::string::npos && !g_unpacked_ytdlp.exchange(true))
+        L("youtube: yt-dlp.exe can't unpack itself here (Wine / Proton?): switching to yt-dlp's unpacked build");
+}
+
 std::wstring ytdlp_cmd(const std::wstring& args)
 {
-    return q(g_tools + L"\\yt-dlp.exe") + L" --no-config --no-warnings --js-runtimes " +
+    return q(ytdlp_exe()) + L" --no-config --no-warnings --js-runtimes " +
            q(L"deno:" + g_tools + L"\\deno.exe") + L" --ffmpeg-location " + q(g_tools) + youtube_lang_arg() + L" " + args;
 }
 
@@ -292,33 +396,88 @@ void remove_tree(const std::wstring& dir)
     RemoveDirectoryW(dir.c_str());
 }
 
-// Downloads a zip and takes one exe out of it (Windows' own tar.exe unpacks zips).
+// Downloads a zip and takes one exe out of it: with Windows' own tar.exe, or, where there is none (Wine and Proton,
+// issue #147) or it fails, with the mod's own zip reader.
 bool fetch_from_zip(const std::wstring& url, const std::wstring& exe, const char* what)
 {
     const std::wstring zip = g_tools + L"\\" + exe + L".zip";
     const std::wstring tmp = g_tools + L"\\unpack-" + exe;
     L("youtube: downloading %s ...", what);
     if (!download(url, zip)) { L("youtube: could not download %s", what); return false; }
-    remove_tree(tmp);
-    CreateDirectoryW(tmp.c_str(), nullptr);
-    wchar_t sys[MAX_PATH];
+    bool ok = false;
+    wchar_t sys[MAX_PATH] = {};
     GetSystemDirectoryW(sys, MAX_PATH);
-    std::string out;
-    DWORD code = 1;
-    run(q(std::wstring(sys) + L"\\tar.exe") + L" -xf " + q(zip) + L" -C " + q(tmp), out, 600000, &code);
-    std::wstring found;
-    bool ok = find_file(tmp, exe, found) &&
-              MoveFileExW(found.c_str(), (g_tools + L"\\" + exe).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
-    remove_tree(tmp);
+    const std::wstring tar = std::wstring(sys) + L"\\tar.exe";
+    if (exists(tar)) {
+        remove_tree(tmp);
+        CreateDirectoryW(tmp.c_str(), nullptr);
+        std::string out;
+        DWORD code = 1;
+        run(q(tar) + L" -xf " + q(zip) + L" -C " + q(tmp), out, 600000, &code);
+        std::wstring found;
+        ok = find_file(tmp, exe, found) &&
+             MoveFileExW(found.c_str(), (g_tools + L"\\" + exe).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+        remove_tree(tmp);
+    }
+    if (!ok) {
+        std::string err;
+        ok = fm::unzip_file(zip, narrow(exe), g_tools + L"\\" + exe, err);
+        if (!ok) L("youtube: the mod's own unpacking of %s failed: %s", what, err.c_str());
+        else if (!exists(tar)) L("youtube: %s unpacked by the mod (Windows' tar.exe isn't here)", what);
+    }
     DeleteFileW(zip.c_str());
     L(ok ? "youtube: %s ready" : "youtube: could not unpack %s", what);
+    return ok;
+}
+
+double file_age_days(const std::wstring& f)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a)) return 0.0;
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto t = [](const FILETIME& x) { return (uint64_t(x.dwHighDateTime) << 32) | x.dwLowDateTime; };
+    const uint64_t n = t(now), m = t(a.ftLastWriteTime);
+    return n > m ? double(n - m) / (10000000.0 * 86400.0) : 0.0;
+}
+
+// yt-dlp's unpacked Windows build (a folder: yt-dlp.exe and _internal) into tools\yt-dlp-win.
+bool fetch_unpacked_ytdlp(bool update)
+{
+    const std::wstring zip = g_tools + L"\\yt-dlp_win.zip";
+    const std::wstring tmp = g_tools + L"\\yt-dlp-win.new";
+    L(update ? "youtube: updating yt-dlp (unpacked build) ..." : "youtube: downloading yt-dlp (unpacked build, for Wine / Proton) ...");
+    if (!download(L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip", zip)) {
+        L("youtube: could not download yt-dlp's unpacked build");
+        return false;
+    }
+    remove_tree(tmp);
+    std::string err;
+    bool ok = fm::unzip_all(zip, tmp, err);
+    DeleteFileW(zip.c_str());
+    std::wstring found;
+    if (ok && !find_file(tmp, L"yt-dlp.exe", found)) { ok = false; err = "no yt-dlp.exe in it"; }
+    if (ok) {
+        // Its folder is the one with yt-dlp.exe in it (the zip may have a folder around it).
+        const std::wstring root = found.substr(0, found.find_last_of(L'\\'));
+        remove_tree(ytdlp_dir());
+        ok = MoveFileExW(root.c_str(), ytdlp_dir().c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+        if (!ok) err = "can't move it into place";
+        else if (update) {   // its age counts from now (the files keep the zip's dates)
+            const HANDLE h = CreateFileW(ytdlp_exe().c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE) { FILETIME now{}; GetSystemTimeAsFileTime(&now); SetFileTime(h, nullptr, nullptr, &now); CloseHandle(h); }
+        }
+    }
+    remove_tree(tmp);
+    L(ok ? "youtube: yt-dlp ready (unpacked build)" : "youtube: could not unpack yt-dlp's unpacked build: %s", err.c_str());
     return ok;
 }
 
 bool ensure_tools()
 {
     CreateDirectoryW(g_tools.c_str(), nullptr);
-    const bool had_ytdlp = exists(g_tools + L"\\yt-dlp.exe");
+    const bool unpacked = use_unpacked_ytdlp();
+    const bool had_ytdlp = exists(ytdlp_exe());
     bool ok = true;
     if (!had_ytdlp || !exists(g_tools + L"\\deno.exe") || !exists(g_tools + L"\\ffmpeg.exe")) {
         if (!g_cfg.auto_download) {
@@ -328,7 +487,12 @@ bool ensure_tools()
         }
         L("youtube: first use: downloading the tools YouTube needs (about 150 MB, once)");
     }
-    if (!had_ytdlp) {
+    // The unpacked build can't update itself: it is downloaded again when a week old.
+    const bool stale = unpacked && had_ytdlp && g_cfg.auto_update && file_age_days(ytdlp_exe()) >= 7.0;
+    if (unpacked && (!had_ytdlp || stale)) {
+        ok &= fetch_unpacked_ytdlp(stale);
+        if (!ok && stale) ok = true;   // keep the one there
+    } else if (!had_ytdlp) {
         L("youtube: downloading yt-dlp ...");
         ok &= download(L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", g_tools + L"\\yt-dlp.exe");
         L(ok ? "youtube: yt-dlp ready" : "youtube: could not download yt-dlp");
@@ -339,10 +503,14 @@ bool ensure_tools()
     if (ok && !exists(g_tools + L"\\ffmpeg.exe"))
         ok &= fetch_from_zip(L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
                              L"ffmpeg.exe", "ffmpeg");
-    if (ok && had_ytdlp && g_cfg.auto_update) {
-        std::string out;
-        run(q(g_tools + L"\\yt-dlp.exe") + L" -U", out, 120000);
+    if (ok && had_ytdlp && g_cfg.auto_update && !unpacked) {
+        std::string out, err;
+        DWORD code = 0;
+        run(q(g_tools + L"\\yt-dlp.exe") + L" -U", out, 120000, &code, &err);
+        note_ytdlp_error(err);
         if (out.find("Updated yt-dlp") != std::string::npos) L("youtube: yt-dlp updated");
+        else if (code != 0)
+            L("youtube: yt-dlp couldn't update itself (exit code %lu): %s", (unsigned long)code, tool_error(err).c_str());
     }
     return ok;
 }
@@ -397,11 +565,18 @@ std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, b
     std::vector<YtTrack> out;
     std::string json;
     DWORD code = 1;
+    std::string err;
     // full: every song's own page too (slow). A SoundCloud set lists only track numbers without it.
-    run(ytdlp_cmd((full ? L"-i -J " : L"--flat-playlist -J ") + q(widen(url))), json, full ? 900000 : 180000, &code);
+    run(ytdlp_cmd((full ? L"-i -J " : L"--flat-playlist -J ") + q(widen(url))), json, full ? 900000 : 180000, &code, &err);
     Json root;
     JsonParser ps{json.data(), json.data() + json.size()};
-    if (json.empty() || !ps.value(root) || root.kind != Json::Obj) return out;
+    if (json.empty() || !ps.value(root) || root.kind != Json::Obj) {
+        note_ytdlp_error(err);
+        const std::string why = tool_error(err);
+        L("youtube: couldn't read %s (yt-dlp exit code %lu)%s%s", url.c_str(), (unsigned long)code, why.empty() ? "" : ": ",
+          why.c_str());
+        return out;
+    }
     if (name) *name = root.s("title");
     bool untitled = false;
     if (const Json* entries = root.get("entries"); entries && entries->kind == Json::Arr) {
@@ -578,20 +753,22 @@ void cacher()
         struct Done { ~Done() { std::lock_guard<std::mutex> lk(g_mu); g_downloading.clear(); } } done;
         std::wstring have;
         if (yt_cached(id, have)) continue;
-        std::string out;
+        std::string out, err;
         DWORD code = 1;
         const auto t0 = GetTickCount64();
         run(ytdlp_cmd(L"-f bestaudio/best --no-playlist --no-mtime -o " + q(g_cache + L"\\" + widen(id) + L".%(ext)s") + L" " +
                       q(widen(yt_page_url(id)))),
-            out, 600000, &code);
+            out, 600000, &code, &err);
         const double secs = (GetTickCount64() - t0) / 1000.0;
         if (yt_cached(id, have)) {
             L("youtube: saved %s%s in %.1f s (%.1f MiB)", id.c_str(), preload ? " (preload)" : "", secs,
               file_size(have) / 1048576.0);
             prune_cache();
         } else {
-            L("youtube: couldn't save %s%s (yt-dlp exit code %lu after %.1f s)", id.c_str(), preload ? " (preload)" : "",
-              (unsigned long)code, secs);
+            note_ytdlp_error(err);
+            const std::string why = tool_error(err);
+            L("youtube: couldn't save %s%s (yt-dlp exit code %lu after %.1f s)%s%s", id.c_str(), preload ? " (preload)" : "",
+              (unsigned long)code, secs, why.empty() ? "" : ": ", why.c_str());
             if (preload) {   // skip it, or the preload would retry it forever
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_pre.failed.insert(id);   // and after the next song change too
@@ -832,7 +1009,7 @@ void yt_prefetch(const std::vector<std::string>& ids)
     g_cv.notify_all();
 }
 
-bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background)
+bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background, bool live)
 {
     stop();
     // A job ends yt-dlp, ffmpeg and anything they started together when the song stops.
@@ -853,6 +1030,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
     SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
 
     std::wstring cmd = q(g_tools + L"\\ffmpeg.exe") + L" -hide_banner -loglevel error -nostdin";
+    if (live) cmd += L" -rw_timeout 10000000";
     if (start_seconds > 0.05) {
         wchar_t ss[32];
         swprintf(ss, 32, L" -ss %.3f", start_seconds);
@@ -905,6 +1083,22 @@ bool PcmProcess::ready()
     return false;
 }
 
+bool PcmProcess::ready_stream(size_t frames)
+{
+    if (!pipe_) return true;
+    DWORD avail = 0;
+    if (!PeekNamedPipe((HANDLE)pipe_, nullptr, 0, nullptr, &avail, nullptr) ||
+        WaitForSingleObject((HANDLE)proc_, 0) == WAIT_OBJECT_0)
+        return true;
+    if (avail >= frames * 4) return true;
+    if (GetTickCount64() - started_ms_ > 60000) {
+        L("custom-radio: live stream produced no audio for a minute, reconnecting");
+        stop();
+        return true;
+    }
+    return false;
+}
+
 bool PcmProcess::discard(uint64_t& frames)
 {
     if (!pipe_) { frames = 0; return false; }
@@ -939,6 +1133,7 @@ size_t PcmProcess::read(int16_t* out, size_t frames)
         if (!ReadFile((HANDLE)pipe_, p + got, (DWORD)(want - got), &n, nullptr) || n == 0) break;
         got += n;
     }
+    if (got) started_ms_ = GetTickCount64();
     return got / 4;
 }
 

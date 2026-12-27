@@ -15,11 +15,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fm {
 
+struct CoverImage;
 using LogFn = void (*)(const char* fmt, ...);
 
 // The low 64 bits of MurmurHash3 x64-128 (seed 0) of a name in lower case with '\' as '/': how the game keys
@@ -64,8 +67,10 @@ constexpr uint64_t ui_texture_key(std::string_view name)
 // The keys VISE's documentation gives, and radio_mudclub as it is in the game's ttdb_ui.ttpf (1.0.2.1).
 static_assert(ui_texture_key("loading_screen_01") == 0x4139DEC467B6636Bull);
 static_assert(ui_texture_key("radio_mudclub") == 0x4565E7460CD71E92ull);
-// radio_mudclub: Custom's logo on the wheel.
-constexpr uint64_t kCustomLogoAsset = ui_texture_key("radio_mudclub");
+// Custom's logo on the wheel: a key of its own, which Custom's place on the wheel asks for and VISE's on / off
+// pictures are bound to. It used to be radio_mudclub (Thrillbilly Mud Club Radio, the station Custom's logo was
+// copied from), but the Mud Club race puts that station on the wheel, and it then showed Custom's logo (#132).
+constexpr uint64_t kCustomLogoAsset = ui_texture_key("gta6cr_custom_slot");
 
 // "<logo>-off.png" beside the logo file, or "" when there is none.
 std::wstring logo_off_file(const std::wstring& logo);
@@ -79,9 +84,23 @@ std::wstring vise_scripts_folder();
 // False when this VISE has no game UI pictures; logo_pictures_failed() turns true when it can't use them later.
 bool logo_pictures_start(LogFn log, const std::wstring& logo, const std::wstring& off);
 bool logo_pictures_failed();
+// The stations of your own (Multiple stations): each one with a logo gets a VISE picture of its own, named
+// gta6cr_station_<n>, and its place on the wheel asks for that picture's key (wheel_set_extra_logo). VISE answers
+// any key it has a picture for, so nothing is added to the game's texture pack and no game reads are hooked.
+// logos[n] is station n's picture file (index 0, Custom, and empty ones: none). Returns the key per station
+// (0: none), or nothing when this VISE has no game UI pictures. A picture VISE can't take (all its picture places in
+// use) shows Custom's logo instead.
+std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos);
 // From the game's script thread, every tick: whether the off picture should show now. Does nothing until VISE's
 // game UI is there; checks 4 times a second.
 void logo_off_tick(double dt, bool off);
+// The song's cover as a station's picture on the wheel (wheel_cover, #145). mode: 0 off, 1 stations without a logo
+// of their own (Custom with the CUSTOM artwork), 2 every station. Each station keeps the cover of its last song;
+// with no cover (or the mode off) its logo comes back. Only where VISE shows pictures on the wheel.
+void logo_cover_mode(int mode, bool custom_has_logo);
+// From the game's script thread: the cover of the song now playing on `station` (0 Custom, n your station n),
+// once it has loaded (null: the song has none).
+void logo_cover_set(int station, std::shared_ptr<const CoverImage> img);
 // At the end: gives the logo back to the game (best effort: VISE takes pictures back only on the script thread).
 void logo_off_stop();
 
