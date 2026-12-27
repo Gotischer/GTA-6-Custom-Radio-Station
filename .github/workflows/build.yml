@@ -15,14 +15,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get stable VISE SDK (v0.4.0)
+      # Build with the newest VISE release (v0.9.1, ABI 1.10). The plugin still runs on older VISE:
+      # it checks for the ABI 1.1 table itself and uses newer host functions only when they are there.
+      - name: Get VISE SDK (v0.9.1)
         uses: actions/checkout@v4
         with:
           repository: letilav0/VISE
-          # Pin the release commit, not the development branch: runners ship ABI 1.1.
-          ref: 2f4381534b6f142341bb7283e406e90b96cc3905
+          # Pin the release commit, not the development branch.
+          ref: 9fea479fcf67e9f4b1d04b67640e50acb59873b8
           persist-credentials: false
           path: vise-sdk-src
+
+      - name: Get VISE 0.4.0 (oldest supported host)
+        uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          ref: 2f4381534b6f142341bb7283e406e90b96cc3905
+          persist-credentials: false
+          path: vise-040-src
 
       - name: Install VISE SDK
         run: |
@@ -34,11 +44,22 @@ jobs:
       - name: VISE 0.4.0 pause menu compatibility
         shell: pwsh
         run: |
-          cmake -S tests -B build/pause -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-sdk-src"
+          cmake -S tests -B build/pause -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-040-src"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/pause --config Release --target gta6cr_vise_pause_contract --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           build/pause/Release/gta6cr_vise_pause_contract.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # The pause menu callbacks against the newest VISE host (v0.8.0).
+      - name: VISE pause menu API (newest SDK)
+        shell: pwsh
+        run: |
+          cmake -S tests -B build/pause-api -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-sdk-src"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/pause-api --config Release --target gta6cr_vise_pause_api --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/pause-api/Release/gta6cr_vise_pause_api.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Native Settings widget tests
@@ -53,7 +74,7 @@ jobs:
       - name: Build
         run: cmake --build build/mod --config Release --parallel 4
 
-      - name: MP4 decoding and radio menu tests
+      - name: MP4 decoding, Subsonic and radio menu tests
         run: |
           cmake -S tests -B build/tests -A x64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -61,6 +82,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           build/tests/Release/gta6cr_tests.exe tests/data
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_subsonic_tests.exe "$env:RUNNER_TEMP/subsonic-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           build/tests/Release/gta6cr_menu_tests.exe package/plugins/gta6-custom-radio/radio.ini
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           build/tests/Release/gta6cr_switch_raster.exe
@@ -71,7 +94,9 @@ jobs:
       - name: Radio regression tests
         shell: pwsh
         run: |
-          cmake --build build/mod --config Release --target gta6cr_vise_abi gta6cr_menu_integration gta6cr_playback_tests --parallel 4
+          cmake --build build/mod --config Release --target gta6cr_vise_abi gta6cr_vise_compat gta6cr_menu_integration gta6cr_playback_tests --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_vise_compat.exe package/plugins/gta6-custom-radio
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           build/mod/Release/gta6cr_menu_integration.exe "$env:RUNNER_TEMP/menu-$([guid]::NewGuid())"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -93,9 +118,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/GTA6-Custom-Radio | Out-Null
           Copy-Item -Recurse package/* dist/GTA6-Custom-Radio/
+          Copy-Item LICENSE dist/GTA6-Custom-Radio/LICENSE.txt
           Copy-Item third_party/radio-native/LICENSE dist/GTA6-Custom-Radio/LICENSE-NativeUI.txt
           Copy-Item third_party/minhook/LICENSE.txt dist/GTA6-Custom-Radio/LICENSE-MinHook.txt
           Copy-Item build/mod/modules/Release/gta6-custom-radio.asi dist/GTA6-Custom-Radio/plugins/
+          ./soloist/Build.ps1 -Destination dist/GTA6-Custom-Radio/plugins/gta6-custom-radio
           build/mod/Release/gta6cr_vise_abi.exe (Resolve-Path dist/GTA6-Custom-Radio/plugins/gta6-custom-radio.asi).Path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Set-Content dist/GTA6-Custom-Radio/SOURCE.txt "https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
@@ -115,14 +142,25 @@ jobs:
       - name: Publish test build (dev only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir pub
           cp dist/GTA6-Custom-Radio/plugins/gta6-custom-radio.asi pub/
           cp dist/GTA6-Custom-Radio/{LICENSE-NativeUI.txt,LICENSE-MinHook.txt,SOURCE.txt} pub/
+          # The newest VISE runner bundle rides along for testing (skipped if the download fails).
+          mkdir -p pub/vise
+          if gh release download -R letilav0/VISE --pattern 'VISE-Runner-Bundle-*windows-x64*.zip' -D pub/vise; then
+            gh release view -R letilav0/VISE --json tagName --jq .tagName > pub/vise/VERSION.txt
+            ls -l pub/vise
+          else
+            echo "::warning::could not download the newest VISE bundle"
+          fi
           cd pub
           git init -q
           git checkout -q -b test-build
           git add gta6-custom-radio.asi LICENSE-NativeUI.txt LICENSE-MinHook.txt SOURCE.txt
+          git add vise 2>/dev/null || true
           git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "test build from ${GITHUB_SHA}"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" test-build
 

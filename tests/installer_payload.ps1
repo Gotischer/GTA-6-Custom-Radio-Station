@@ -16,7 +16,7 @@ try {
         $code.Substring($pos + $marker.Length), [ref]$tokens, [ref]$errors)
     if ($errors) { throw $errors[0] }
     foreach ($name in 'Copy-ModFiles','Get-InstalledModVersion','Get-VersionText','New-WorkDir','Find-ModPayload','Get-RadioLayout','Test-RadioLayout','Install-Mod','Get-ViseState','Select-ViseMode','Set-LarpMnk',
-            'Invoke-Install','Invoke-Uninstall','Resolve-RunnerDir','Get-RunnerExesInDir') {
+            'Invoke-Install','Invoke-Uninstall','Repair-ViseLoader','Remove-KeroseneLeftovers','Resolve-RunnerDir','Get-RunnerExesInDir') {
         $fn = $ast.Find({ param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         }, $false)
@@ -168,7 +168,7 @@ try {
     Assert-Theme $data
     # An update must fill gaps without replacing a custom font, icon or profile.
     Remove-Item -LiteralPath "$data\radio-menu-theme\heading.ttf","$data\radio-menu-theme\prompts\xbox-a.png"
-    $mine = @('radio-menu-theme\body.ttf','radio-menu-theme\prompts\ps-x.png','radio.ini','youtube.txt','plex.txt','logo.png','music\sample.mp3')
+    $mine = @('radio-menu-theme\body.ttf','radio-menu-theme\prompts\ps-x.png','radio.ini','youtube.txt','plex.txt','subsonic.ini','logo.png','music\sample.mp3')
     foreach ($f in $mine) { Set-Content -LiteralPath (Join-Path $data $f) -NoNewline -Value "keep $f" }
     Copy-ModFiles $package $target
     foreach ($f in $mine) {
@@ -202,6 +202,21 @@ try {
         function Write-Warn($message) { [void]$warnings.Add($message) }
         function Set-LarpMnk($dir) { throw 'Unexpected input configuration change' }
         function Get-LatestRelease { throw 'Unexpected release lookup' }
+        # Keeping a tested loader should not produce a compatibility warning.
+        foreach ($pair in '0.4.0:1.1','0.5.0:1.5') {
+            $version,$abi = $pair.Split(':')
+            $state = [pscustomobject]@{ Complete=$true; Version=$version; Abi=[version]$abi }
+            $warnings.Clear()
+            if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or $warnings.Count) {
+                throw "Unexpected VISE warning or update for $version"
+            }
+        }
+        $warnings.Clear()
+        $state = [pscustomobject]@{ Complete=$true; Version='0.5.1'; Abi=[version]'1.5' }
+        if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or !($warnings -like '*0.5.1*may not work*')) {
+            throw 'Untested VISE version should still warn'
+        }
+        Write-Output 'PASS VISE installer warnings: 0.4.0, 0.5.0 and unknown patch'
         $answers.Enqueue('x')
         $answers.Enqueue('0')
         if ((Invoke-Install $bin) -eq 0 -or (Test-Path "$bin\plugins\$DATA_NAME.asi")) { throw 'Cancel wrote files' }
@@ -266,6 +281,45 @@ try {
             throw 'Existing unattended or full install path changed'
         }
         Write-Output 'PASS VISE choice: keep, cancel, missing/unknown/incompatible versions, full and unattended installs'
+        # Kerosene (issue #59): off by default, asked for with /kerosene or a yes when asked.
+        $steps.Clear()
+        function Install-Vise($dir, $state, [switch]$Kerosene) { [void]$steps.Add("vise kerosene=$([bool]$Kerosene)"); return $true }
+        if ((Invoke-Install $bin) -ne 0 -or $steps[0] -ne 'vise kerosene=False') { throw 'Kerosene installed without being asked for' }
+        $steps.Clear()
+        if ((Invoke-Install $bin -Kerosene) -ne 0 -or $steps[0] -ne 'vise kerosene=True') { throw '/kerosene not passed on to VISE' }
+        # Kerosene's own installer swapped VISE's loader for ViceHook's: put VISE's back from its backup.
+        $kero = Join-Path $root 'kerosene-swapped'
+        New-Item -ItemType Directory -Path "$kero\Kerosene-backup\2026-12-17_134439" -Force | Out-Null
+        Set-Content "$kero\xinput1_4.dll" 'ViceHookLoader'
+        Set-Content "$kero\Kerosene-backup\2026-12-17_134439\xinput1_4.dll" 'loads vise_core.dll'
+        & {
+            function Read-YesNo($message, $default) { return $true }
+            Repair-ViseLoader $kero
+        }
+        if ((Get-Content "$kero\xinput1_4.dll") -ne 'loads vise_core.dll' -or
+            !(Get-ChildItem "$kero\Kerosene-backup" -Recurse -Filter 'xinput1_4.dll' | Where-Object { (Get-Content $_.FullName) -eq 'ViceHookLoader' })) {
+            throw 'VISE loader not restored, or the replaced one not kept'
+        }
+        Repair-ViseLoader $kero   # already VISE's: nothing changes
+        Set-Content "$kero\xinput1_4.dll" 'ViceHookLoader'
+        Repair-ViseLoader $kero   # declined (Read-YesNo answers no here): left alone
+        if ((Get-Content "$kero\xinput1_4.dll") -ne 'ViceHookLoader') { throw 'VISE loader replaced without a yes' }
+        # Kerosene through VISE plus Kerosene's own copy in mods (issue #104): the mods copy moves out.
+        $twice = Join-Path $root 'kerosene-twice'
+        New-Item -ItemType Directory -Path "$twice\plugins", "$twice\mods" -Force | Out-Null
+        Set-Content "$twice\plugins\Kerosene.asi" 'vise kerosene'
+        Set-Content "$twice\mods\Kerosene.asi" 'own kerosene'
+        Set-Content "$twice\mods\ViceHook.dll" 'real vicehook'
+        Remove-KeroseneLeftovers $twice   # declined: left alone
+        if (!(Test-Path "$twice\mods\Kerosene.asi")) { throw 'Kerosene copy moved without a yes' }
+        & {
+            function Read-YesNo($message, $default) { return $true }
+            Remove-KeroseneLeftovers $twice
+        }
+        if ((Test-Path "$twice\mods\Kerosene.asi") -or (Test-Path "$twice\mods\ViceHook.dll") -or
+            !(Test-Path "$twice\plugins\Kerosene.asi") -or
+            !(Get-ChildItem "$twice\Kerosene-backup" -Recurse -Filter 'Kerosene.asi')) { throw 'Kerosene leftovers not moved' }
+        Write-Output 'PASS Kerosene: off by default, /kerosene passed on, VISE loader put back after Kerosene''s own installer'
     }
     foreach ($case in 'profiles-only','data-only','empty','wrong-type','no-host','local-build') {
         $top = Join-Path $root $case
@@ -344,6 +398,15 @@ try {
         $folder = Join-Path $cleanDir "plugins\$DATA_NAME"
         Assert-Fallback $folder
         Assert-Theme $folder
+        $worker = Join-Path $folder 'Soloist.Native.exe'
+        if ($runnerExe -eq 'vodka.exe') {
+            $shipped = Join-Path $package "plugins\$DATA_NAME\Soloist.Native.exe"
+            if ((Get-FileHash -LiteralPath $worker).Hash -ne (Get-FileHash -LiteralPath $shipped).Hash) {
+                throw 'Soloist worker missing or changed on Vodka install'
+            }
+        } elseif (Test-Path -LiteralPath $worker) {
+            throw 'Soloist worker installed on an unsupported runner'
+        }
         foreach ($item in 'radio.ini','fonts\Barlow-SemiBold.ttf','fonts\BarlowCondensed-Bold.ttf','..\gta6-custom-radio.asi') {
             if (!(Get-Item -LiteralPath (Join-Path $folder $item)).Length) { throw "Incomplete clean install: $case $item" }
         }
