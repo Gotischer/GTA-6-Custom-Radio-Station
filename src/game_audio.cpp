@@ -193,6 +193,7 @@ uintptr_t g_image_base = 0;
 std::atomic<unsigned long long> g_wp_calls{0}, g_wp_filled{0};
 uint64_t g_wp_cursor = 0;   // under g_ring_mu
 uint32_t g_wp_tick = 0;     // the mixer tick g_wp_block was built for, under g_ring_mu
+uint64_t g_wp_tick_ms = 0;  // when that tick was last seen advancing, under g_ring_mu
 float g_wp_block[512];      // one tick's 256 stereo frames, shared by every wave player of that tick
 
 size_t hooked_generate(void* wp)
@@ -212,7 +213,13 @@ size_t hooked_generate(void* wp)
     // Several wave players are asked for the same tick: build its block once, or the cursor would advance
     // once per wave player and the music would run at a multiple of its speed.
     const uint32_t tick = *reinterpret_cast<uint32_t*>(audio + 0x1548);
-    if (tick != g_wp_tick) {
+    const uint64_t now = GetTickCount64();
+    const bool same_tick = tick == g_wp_tick;
+    // The tick stops advancing while the game is paused or the map is open, but the wave players are still
+    // asked for their block. Rebuilding it would repeat those 256 frames (a loop) and moving the cursor on
+    // would keep the music playing into the pause; silence is what the game itself plays then.
+    const bool frozen = same_tick && now - g_wp_tick_ms > 40;
+    if (!same_tick) {
         if (g_written < 256 || g_wp_cursor + 256 > g_written) {
             g_wp_cursor = g_written > kRing ? g_written - kRing / 2 : 0;   // fell behind: start again
         }
@@ -223,6 +230,7 @@ size_t hooked_generate(void* wp)
         }
         g_wp_cursor += 256;
         g_wp_tick = tick;
+        g_wp_tick_ms = now;
         ++g_wp_filled;
     }
     for (uint16_t i = 0; i < ch; ++i) {
@@ -230,8 +238,9 @@ size_t hooked_generate(void* wp)
         if (slot == 0xffff) continue;
         auto* dst = reinterpret_cast<float*>(ob + static_cast<size_t>(slot) * 0x400);
         for (size_t k = 0; k < 256; ++k)
-            dst[k] = ch == 1 ? 0.5f * (g_wp_block[k * 2] + g_wp_block[k * 2 + 1])
-                             : g_wp_block[k * 2 + (i & 1)];
+            dst[k] = frozen ? 0.0f
+                            : (ch == 1 ? 0.5f * (g_wp_block[k * 2] + g_wp_block[k * 2 + 1])
+                                       : g_wp_block[k * 2 + (i & 1)]);
     }
     return r;
 }
